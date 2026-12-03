@@ -25,6 +25,7 @@ namespace CloverPitCoop.Net
         Kick = 16,          // "you've been removed" (kick / ban), with a reason; the receiver disconnects
         Card = 17,          // the memory card on the sender's altar: id + holographic (foil) level
         Settings = 15,      // host -> client: the host's rules and layout (JSON), used for this session only
+        JoinDenied = 18,    // host -> joiner: you can't play in this game (reason code + detail); the host then hangs up
     }
 
     internal static class Msg

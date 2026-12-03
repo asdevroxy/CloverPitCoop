@@ -230,6 +230,19 @@ namespace CloverPitCoop
             Add(new Row { Label = () => "Join direct game", Activate = () => { if (TryPort(out int p)) { SaveAddress(); S.JoinDirect(_ip.Trim(), p); S.Toast($"Joining {_ip}:{p}..."); } } });
             Add(new Row { Label = () => S.Transport != null ? "Disconnect" : "Disconnect (not connected)", Activate = () => { if (S.Transport != null) { S.Disconnect(); S.Toast("Disconnected."); } } });
             Add(new Row { Label = () => "Players" + (HasPartner ? $"  <color=#888>({S.Partner.Name})</color>" : ""), Activate = () => ShowPage(1) });
+            Add(new Row
+            {
+                Label = () => (Plugin.Cfg.rules.forceDisableDlc ? "DLC (Unholy Fusion): forced off" : "DLC (Unholy Fusion): on for players who own it")
+                    + (Plugin.Cfg.UsingHostSettings ? "  <color=#888>(host's rule)</color>" : "  <color=#888>(from the next run)</color>"),
+                Activate = () =>
+                {
+                    // The host decides the rules for both players: a joiner can't change them while linked.
+                    if (Plugin.Cfg.UsingHostSettings) { S.Toast("The host decides this while you're in their game."); return; }
+                    bool off = !Plugin.Cfg.rules.forceDisableDlc;
+                    Plugin.Cfg.SaveForceDisableDlc(off);
+                    S.Toast(off ? "DLC forced off for everyone in your games, from the next run." : "DLC on for players who own it, from the next run.");
+                },
+            });
             Add(new Row { Label = () => "Close", Activate = () => SetOpen(false) });
             BuildPlayerRows();
         }

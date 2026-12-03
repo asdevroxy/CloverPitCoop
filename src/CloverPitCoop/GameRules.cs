@@ -466,8 +466,23 @@ namespace CloverPitCoop
             }
         }
 
+        /// <summary>Host: the DLC memory card our run is using, if any, and the partner would have to play it.</summary>
+        public static bool HostDlcCard(out RunModifierScript.Identifier card)
+        {
+            card = RunModifierScript.Identifier.undefined;
+            if (!Plugin.Cfg.rules.shareHostMemoryCard || GameplayData.Instance == null || !GameplayData.RunModifier_AlreadyPicked()) return false;
+            card = GameplayData.RunModifier_GetCurrent();
+            return Dlc.IsDlcCard(card);
+        }
+
         private static void SendMemoryCard(RunModifierScript.Identifier id)
         {
+            // A partner without the DLC can't play a DLC card: they're dropped instead (with the reason, on both sides).
+            if (CoopSession.IsHost && Plugin.Cfg.rules.shareHostMemoryCard && Dlc.IsDlcCard(id) && !S.Partner.HasDlc)
+            {
+                S.DenyForDlc(S.Partner.Name, id);
+                return;
+            }
             var (ms, w) = Msg.Begin(MsgType.MemoryCard);
             w.Write(id.ToString());
             S.Send(ms);
@@ -479,6 +494,12 @@ namespace CloverPitCoop
             string name = r.ReadString();
             if (name.Length == 0) { _hostCard = null; return; } // host started a new run and hasn't picked yet
             if (!TryParseId(name, out RunModifierScript.Identifier id)) return;
+            if (Dlc.IsDlcCard(id) && !Dlc.LocalActive)
+            {
+                // The host should have turned us away already; never set up a card our game can't run.
+                S.Toast($"The host is playing \"{Dlc.CardLabel(id)}\", a DLC memory card. The DLC is off on your side (not owned, or switched off for this run).");
+                return;
+            }
             _hostCard = id;
             if (GameplayData.Instance == null) return;
             if (GameplayData.RunModifier_AlreadyPicked() || _cardAppliedRun == GameplayData.Instance)

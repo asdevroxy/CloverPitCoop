@@ -20,6 +20,7 @@ namespace CloverPitCoop
         public System.Numerics.BigInteger Debt;
         public bool HasDoorKey;
         public bool ReadyToDie;
+        public bool HasDlc;     // they own the DLC: their own claim (from the hello), not verified
         public int Phase;
         public Vector3 CamPos;
         public Quaternion CamRot = Quaternion.identity;
@@ -150,6 +151,27 @@ namespace CloverPitCoop
             catch (Exception e) { Plugin.Log.LogWarning("Dropping partner: " + e.Message); }
         }
 
+        public const byte JoinDeniedDlcCard = 1;
+        private float _lastDeny = -999f;
+
+        /// <summary>
+        /// Host: the partner can't play our DLC memory card. Tell them why, tell ourselves, and hang up
+        /// (a Steam host opens a fresh lobby, as after a kick).
+        /// </summary>
+        public void DenyForDlc(string who, RunModifierScript.Identifier card)
+        {
+            if (Transport == null || !IsHost) return;
+            if (Time.unscaledTime - _lastDeny < 3f) return; // the joiner's repeated hellos get one answer
+            _lastDeny = Time.unscaledTime;
+            var (ms, w) = Msg.Begin(MsgType.JoinDenied);
+            w.Write(JoinDeniedDlcCard);
+            w.Write(card.ToString());
+            Send(ms);
+            string msg = $"{who} can't join: your memory card \"{Dlc.CardLabel(card)}\" is from the Unholy Fusion DLC, and they don't own it.";
+            if (HelloReceived) Unlink(msg); else Toast(msg);
+            StartCoroutine(DropSoon(Transport));
+        }
+
         public void HostDirect(int port) { Disconnect(); Transport = TcpTransport.Host(port, Plugin.Cfg.connection.directPassword); }
         public void JoinDirect(string ip, int port) { Disconnect(); Transport = TcpTransport.Join(ip, port, Plugin.Cfg.connection.directPassword); }
 
@@ -273,6 +295,8 @@ namespace CloverPitCoop
             var (ms, w) = Msg.Begin(MsgType.Hello);
             w.Write(LocalName());
             w.Write(Plugin.Version);
+            // Ownership, not our own rule: once linked the joiner plays by the host's rules anyway.
+            w.Write(Dlc.LocalOwns);
             Send(ms);
         }
 
@@ -332,7 +356,8 @@ namespace CloverPitCoop
             {
                 var type = (MsgType)r.ReadByte();
                 // Nothing but the hello counts until the handshake (and its version check) has passed.
-                if (!HelloReceived && type != MsgType.Hello) return;
+                // (JoinDenied is the exception: a host turns a joiner away before linking.)
+                if (!HelloReceived && type != MsgType.Hello && type != MsgType.JoinDenied) return;
                 switch (type)
                 {
                     case MsgType.Hello:
@@ -345,8 +370,16 @@ namespace CloverPitCoop
                             if (!_versionWarned) { _versionWarned = true; Toast($"{name} has co-op mod {CleanName(version)}, you have {Plugin.Version}. Both players need the same version."); }
                             return;
                         }
+                        bool partnerDlc = r.ReadBoolean();
                         // On Steam, show the name Steam vouches for, not the one the partner typed into their hello.
                         if (Transport is SteamTransport && !string.IsNullOrEmpty(Transport.PartnerName)) name = Transport.PartnerName;
+                        // A joiner without the DLC can't play the host's DLC memory card: turn them away.
+                        if (IsHost && !partnerDlc && GameRules.HostDlcCard(out RunModifierScript.Identifier dlcCard))
+                        {
+                            DenyForDlc(name, dlcCard);
+                            return;
+                        }
+                        Partner.HasDlc = partnerDlc;
                         Partner.Name = name;
                         Partner.ModVersion = CleanName(version);
                         bool first = !HelloReceived;
@@ -413,6 +446,24 @@ namespace CloverPitCoop
                         }
                         Disconnect();
                         Toast($"{who} removed you from the game ({reason}).");
+                        return;
+                    }
+                    case MsgType.JoinDenied:
+                    {
+                        if (IsHost) break; // only a host turns people away
+                        byte reason = r.ReadByte();
+                        string detail = r.ReadString();
+                        string host = HelloReceived ? Partner.Name : CleanName(Transport?.PartnerName);
+                        if (host == "Partner") host = "the host";
+                        string why;
+                        if (reason == JoinDeniedDlcCard)
+                        {
+                            string card = GameRules.TryParseId(detail, out RunModifierScript.Identifier id) && Dlc.IsDlcCard(id) ? "\"" + Dlc.CardLabel(id) + "\"" : "a DLC card";
+                            why = $"they're playing the memory card {card} from the Unholy Fusion DLC, and you don't own the DLC.";
+                        }
+                        else why = "they turned you away.";
+                        Disconnect();
+                        Toast($"Can't join {host}: {why}");
                         return;
                     }
                     case MsgType.Settings:

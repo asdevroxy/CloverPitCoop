@@ -30,6 +30,15 @@ Both players need the same mod version (`sync.requireSameModVersion`).
 box out of the grate and splits the wall decorations so the partner side gets them without mirrored graffiti. Turn it
 off if another mod touches those meshes or something looks wrong. It applies from the next run.
 
+## DLC (Unholy Fusion)
+
+Each player gets the DLC (surgery machine, fusion charms, DLC memory cards) only if they own it.
+`rules.forceDisableDlc` turns it off for everyone; like every rule, the host's value is used by both players while
+linked, without changing the joiner's file. It applies from the next run. Since the joiner plays the host's memory card, a player without the DLC can't join
+a host whose run uses a DLC memory card: both players are told why. If the host picks a DLC card while linked with
+such a player, that player is disconnected the same way. A player without the DLC sees a spinning purple question mark in place
+of each Fusion charm the partner has.
+
 ## Direct (IP) games
 
 Set the same `connection.directPassword` in both players' config files before hosting or joining a direct game.

@@ -54,8 +54,10 @@ namespace CloverPitCoop
         // Door
         public bool doorNeedsBothKeys = true;
         public bool doorNeedsBothClicks = true;
-        // Off-limits content
-        public bool disableDlc = true;
+        // DLC (Unholy Fusion): on for each player who owns it, unless this is true, which turns it off for everyone.
+        // Like every rule, the host's value is used by both players while linked (the joiner's file isn't changed).
+        // A player without the DLC can't join a host whose memory card is a DLC card. Applies from the next run.
+        public bool forceDisableDlc = false;
     }
 
     [Serializable]
@@ -142,7 +144,6 @@ namespace CloverPitCoop
         public Placement securityCamera = new Placement(new Vector3(4f, 9.4f, -6.95f), 90f); // shared, above the reward boxes
         public Placement goldenToiletSticker = new Placement(new Vector3(3f, 4f, -6.96f), 90f); // completion %, on the front wall above the WC
         public bool hideMagazineStand = true;
-        public bool hideSurgeryMachine = true;
     }
 
     [Serializable]
@@ -262,6 +263,17 @@ namespace CloverPitCoop
             connection.directJoinAddress = _file.connection.directJoinAddress;
             connection.directPort = _file.connection.directPort;
             WriteFile();
+        }
+
+        /// <summary>
+        /// Menu edit of our own rule (host or not linked). Saved to our file; a host's linked partner gets it with
+        /// the rest of the rules (in memory only). While we play by a host's rules, theirs stays in effect.
+        /// </summary>
+        public void SaveForceDisableDlc(bool off)
+        {
+            _file.rules.forceDisableDlc = off;
+            WriteFile();
+            Rebuild();
         }
 
         private void WriteFile()

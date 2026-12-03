@@ -948,6 +948,18 @@ namespace CloverPitCoop
             finally { if (pooled != null) CardScript.PoolDestroy(pooled); }
         }
 
+        /// <summary>The slot machine's material, so the "?" is lit like the room (null: flat colour).</summary>
+        private static Material QuestionMarkMaterialSource()
+        {
+            try
+            {
+                if (SlotMachineScript.instance != null && SlotMachineScript.instance.meshRendererSlotMachine != null)
+                    return SlotMachineScript.instance.meshRendererSlotMachine.sharedMaterial;
+            }
+            catch { }
+            return null;
+        }
+
         private List<CharmItem> _items;
         private int _itemsSig;
 
@@ -961,10 +973,13 @@ namespace CloverPitCoop
             _charmsHolder = new GameObject("Coop Partner Charms");
             _charmsHolder.SetActive(false); // nothing inside runs Awake while we strip it
 
+            var unknown = new List<CharmItem>();
+            var built = new List<(GameObject copy, Vector3 pos)>();
             foreach (var it in items)
             {
                 PowerupScript src = PowerupScript.GetPowerup_Quick(it.id);
-                if (src == null) continue;
+                // A charm this game never loaded (a DLC charm when we don't have the DLC): a "?" goes there instead.
+                if (src == null) { unknown.Add(it); continue; }
                 // The charm's model lives in its meshHolder, which the game re-parents onto the shelf/shop slot.
                 GameObject copy = Instantiate(Visual(src).gameObject, _charmsHolder.transform, false);
                 copy.name = "Partner " + it.id;
@@ -977,9 +992,34 @@ namespace CloverPitCoop
                 copy.transform.SetPositionAndRotation(pos, it.rot);
                 copy.transform.localScale = it.scale;
                 ApplyLook(copy.transform, it);
+                if (!GameRules.IsSkeleton(it.id)) built.Add((copy, pos));
             }
             VisualCopy.MakeInert(_charmsHolder, screens: false, solids: false);
             _charmsHolder.SetActive(true);
+            // How tall the partner's other charms are and how far their bottom sits from the pivot, so the "?" fits in.
+            // (Measured once the holder is active: hidden renderers report empty bounds.)
+            float sizeSum = 0f; Vector3 offsetSum = Vector3.zero; int sized = 0;
+            if (unknown.Count > 0)
+                foreach (var (copy, pos) in built)
+                {
+                    var rs = copy.GetComponentsInChildren<Renderer>(false);
+                    if (rs.Length == 0) continue;
+                    Bounds b = rs[0].bounds;
+                    for (int k = 1; k < rs.Length; k++) b.Encapsulate(rs[k].bounds);
+                    if (b.size.y > 0.05f && b.size.y < 3f) { sizeSum += b.size.y; offsetSum += b.min - pos; sized++; }
+                }
+            float qHeight = sized > 0 ? Mathf.Clamp(sizeSum / sized, 0.15f, 1.5f) : 0.45f;
+            Vector3 qBase = sized > 0 ? offsetSum / sized : Vector3.zero;
+            qBase.x = 0f; qBase.z = 0f; // only lift it: sideways offsets differ charm to charm
+            foreach (var it in unknown)
+            {
+                if (GameRules.IsSkeleton(it.id)) continue;
+                float shift = RoomLayout.PartnerShiftFor(it.pos);
+                Vector3 pos = it.pos + new Vector3(shift, 0f, 0f) + qBase;
+                GameObject q = QuestionMark.Create(_charmsHolder.transform, qHeight, QuestionMarkMaterialSource());
+                q.name = "Partner " + it.id + " (unknown)";
+                q.transform.position = pos;
+            }
             if (!_loggedCharms) { _loggedCharms = true; Plugin.Log.LogInfo($"PartnerView: showing {_charmsHolder.transform.childCount} of the partner's charms (got {items.Count})."); }
         }
     }

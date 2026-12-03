@@ -394,12 +394,12 @@ namespace CloverPitCoop
         {
             foreach (string p in CablesToHide) SetActiveIfFound(_room, p, false);
             CollapseBones(_room);
-            // DLC content is never used in co-op. Only renderers/colliders are turned off so the game's script
-            // (which already does nothing without the DLC) stays alive.
+            // The DLC surgery machine shows only for a player with the DLC on. Only renderers/colliders are turned off
+            // so the game's script (which already does nothing without the DLC) stays alive.
             // The magazine stand is removed too (FISH: clutter at the front-wall seam).
             // (Read when the room is built, i.e. at the start of a run.)
             var hide = new System.Collections.Generic.List<string>();
-            if (Plugin.Cfg.layout.hideSurgeryMachine) hide.Add("Surgery Machine");
+            if (!Dlc.LocalActive) hide.Add("Surgery Machine");
             if (Plugin.Cfg.layout.hideMagazineStand) hide.Add("Magazine Stand & Magazines");
             foreach (string path in hide)
             {
