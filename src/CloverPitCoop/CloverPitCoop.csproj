@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>CloverPitCoop</AssemblyName>
     <RootNamespace>CloverPitCoop</RootNamespace>
-    <Version>0.9.5</Version>
+    <Version>0.9.6</Version>
   </PropertyGroup>
   <Target Name="CopyToGamePlugins" AfterTargets="Build" Condition="'$(CopyToGame)' == 'true' And Exists('$(BepInExDir)\plugins')">
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(BepInExDir)\plugins" />

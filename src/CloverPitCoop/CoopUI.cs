@@ -117,7 +117,12 @@ namespace CloverPitCoop
                 r.Back.color = RowColor;
                 Place((RectTransform)go.transform, new Vector2(0.5f, 1), new Vector2(0.5f, 1), new Vector2(0, y), new Vector2(680, 48));
                 r.Text = MakeText(go.transform, "Label", 28, TextAlignmentOptions.MidlineLeft);
-                Place(r.Text.rectTransform, new Vector2(0, 0.5f), new Vector2(0, 0.5f), new Vector2(18, 0), new Vector2(650, 44), pivot: new Vector2(0, 0.5f));
+                Place(r.Text.rectTransform, new Vector2(0, 0.5f), new Vector2(0, 0.5f), new Vector2(18, 0), new Vector2(644, 44), pivot: new Vector2(0, 0.5f));
+                // Long labels shrink to fit the row instead of running past it (and are cut with "..." at the smallest size).
+                r.Text.enableAutoSizing = true;
+                r.Text.fontSizeMax = 28;
+                r.Text.fontSizeMin = 16;
+                r.Text.overflowMode = TextOverflowModes.Ellipsis;
             }
             ShowPage(0);
 
@@ -223,7 +228,7 @@ namespace CloverPitCoop
                     S.Toast("Hosting a Steam lobby. The invite window opens when it's ready.");
                 },
             });
-            Add(new Row { Label = () => "Join with Steam: accept your friend's invite in Steam", Activate = () => S.Toast("Open Steam (Shift+Tab) and accept your friend's game invite.") });
+            Add(new Row { Label = () => "Join with Steam: accept a friend's invite", Activate = () => S.Toast("Open Steam (Shift+Tab) and accept your friend's game invite.") });
             Add(new Row { Label = () => "Direct IP:   " + _ip + (Blink(0) ? "_" : ""), EditIp = true, Activate = () => { } });
             Add(new Row { Label = () => "Port:   " + _port + (Blink(1) ? "_" : ""), EditPort = true, Activate = () => { } });
             Add(new Row { Label = () => "Host direct game", Activate = () => { if (TryPort(out int p)) { S.HostDirect(p); S.Toast($"Hosting a direct game on port {p}."); } } });
@@ -232,8 +237,8 @@ namespace CloverPitCoop
             Add(new Row { Label = () => "Players" + (HasPartner ? $"  <color=#888>({S.Partner.Name})</color>" : ""), Activate = () => ShowPage(1) });
             Add(new Row
             {
-                Label = () => (Plugin.Cfg.rules.forceDisableDlc ? "DLC (Unholy Fusion): forced off" : "DLC (Unholy Fusion): on for players who own it")
-                    + (Plugin.Cfg.UsingHostSettings ? "  <color=#888>(host's rule)</color>" : "  <color=#888>(from the next run)</color>"),
+                Label = () => (Plugin.Cfg.rules.forceDisableDlc ? "DLC: forced off" : "DLC: on for owners")
+                    + (Plugin.Cfg.UsingHostSettings ? "  <color=#888>(host's rule)</color>" : "  <color=#888>(from next run)</color>"),
                 Activate = () =>
                 {
                     // The host decides the rules for both players: a joiner can't change them while linked.

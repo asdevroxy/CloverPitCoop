@@ -12,7 +12,7 @@ namespace CloverPitCoop
     {
         public const string Guid = "cloverpit.coop";
         public const string Name = "CloverPit Co-op";
-        public const string Version = "0.9.5";
+        public const string Version = "0.9.6";
 
         internal static ManualLogSource Log;
         internal static CoopConfig Cfg;
