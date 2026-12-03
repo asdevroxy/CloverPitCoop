@@ -21,8 +21,10 @@ namespace CloverPitCoop
         private CoopSession S => CoopSession.Instance;
         private void Awake() => Instance = this;
 
-        private const float Interval = 1f / 12f;
-        private const byte FPose = 1, FActive = 2, FText = 4, FRenderer = 8, FDefine = 16;
+        private const byte FPose = 1, FActive = 2, FText = 4, FRenderer = 8, FDefine = 16, FExtra = 128;
+        // Second flags byte (after FExtra): looks that aren't on/off.
+        private const byte XColor = 1, XSprite = 2, XLight = 4, XParticle = 8, XMaterial = 16;
+        private const int MaxTargets = 50000;
 
         // ------------------------------------------------------------------ sending (our props)
 
@@ -33,6 +35,12 @@ namespace CloverPitCoop
             public Transform T, Parent;
             public TMP_Text Text;
             public Renderer R;
+            public UnityEngine.UI.Graphic G; // UI pieces toggled by enabled (e.g. the slot's title-logo RawImage)
+            public SpriteRenderer SR;
+            public UnityEngine.UI.Image Img;
+            public Light L;
+            public ParticleSystem PS;
+            public Color ColorValue; public string SpriteValue, MaterialValue; public bool LightOn, Emitting; public float LightIntensity; public Color LightColor;
             public bool Defined, Known;
             public Vector3 Pos, Scale;
             public Quaternion Rot;
@@ -64,6 +72,14 @@ namespace CloverPitCoop
             {
                 var (copy, src, perChild) = RoomLayout.GetProp(i);
                 if (src == null) continue;
+                // The prop's own root too (e.g. the giant wall number is a text on the root itself). Its pose is the layout's.
+                _nodes.Add(new Node
+                {
+                    Id = _nodes.Count, Prop = i, Path = ".", T = src, Parent = src.parent,
+                    Text = src.GetComponent<TMP_Text>(), R = src.GetComponent<Renderer>(), G = src.GetComponent<UnityEngine.UI.Graphic>(),
+                    SR = src.GetComponent<SpriteRenderer>(), Img = src.GetComponent<UnityEngine.UI.Image>(), L = src.GetComponent<Light>(), PS = src.GetComponent<ParticleSystem>(),
+                    Scale = new Vector3(float.NaN, 0, 0),
+                });
                 for (int c = 0; c < src.childCount; c++)
                     Walk(src.GetChild(c), i, Seg(src, src.GetChild(c)), perChild, skip);
             }
@@ -76,7 +92,8 @@ namespace CloverPitCoop
             var n = new Node
             {
                 Id = _nodes.Count, Prop = prop, Path = path, T = t, Parent = t.parent,
-                Text = t.GetComponent<TMP_Text>(), R = t.GetComponent<Renderer>(),
+                Text = t.GetComponent<TMP_Text>(), R = t.GetComponent<Renderer>(), G = t.GetComponent<UnityEngine.UI.Graphic>(),
+                SR = t.GetComponent<SpriteRenderer>(), Img = t.GetComponent<UnityEngine.UI.Image>(), L = t.GetComponent<Light>(), PS = t.GetComponent<ParticleSystem>(),
             };
             if (skipPose) n.Scale = new Vector3(float.NaN, 0, 0); // marker: this child is placed by the layout, don't send its pose
             _nodes.Add(n);
@@ -97,8 +114,19 @@ namespace CloverPitCoop
             return k == 0 ? child.name : child.name + "#" + k;
         }
 
+        private int _idleBuild = -1;
+        private bool _wasLinked;
+        private float _idleAt;
+
         private void Update()
         {
+            // Nobody linked: show the partner half as a fresh station (once per room build, and again after a partner leaves).
+            if (S != null && S.IsLinked) _wasLinked = true;
+            else if (RoomLayout.PartnerHalf != null && CoopSession.LocalInRun)
+            {
+                if (_idleBuild != RoomLayout.BuildId || _wasLinked) { _idleBuild = RoomLayout.BuildId; _wasLinked = false; _idleAt = Time.unscaledTime + 1f; }
+                if (_idleAt > 0f && Time.unscaledTime >= _idleAt) { _idleAt = 0f; PartnerIdle.Apply(); }
+            }
             if (S == null || !S.IsLinked) return;
             if (RoomLayout.BuildId != _builtFor && RoomLayout.PropCount > 0 && CoopSession.LocalInRun)
             {
@@ -107,7 +135,7 @@ namespace CloverPitCoop
                 RequestAll(); // our copy is new too: ask the partner for their full state
             }
             if (Time.unscaledTime < _next || !CoopSession.LocalInRun || _nodes.Count == 0) return;
-            _next = Time.unscaledTime + Interval;
+            _next = Time.unscaledTime + 1f / Plugin.Cfg.sync.stationPerSecond;
             try { SendChanges(); } catch (Exception e) { Plugin.Log.LogError("StationSync send: " + e); }
         }
 
@@ -126,8 +154,31 @@ namespace CloverPitCoop
                 if (!n.Known || active != n.Active) f |= FActive;
                 string text = n.Text != null ? n.Text.text : null;
                 if (n.Text != null && (!n.Known || text != n.TextValue)) f |= FText;
-                bool ren = n.R != null && n.R.enabled;
-                if (n.R != null && (!n.Known || ren != n.REnabled)) f |= FRenderer;
+                bool hasEn = n.R != null || n.G != null;
+                bool ren = n.R != null ? n.R.enabled : n.G != null && n.G.enabled;
+                if (hasEn && (!n.Known || ren != n.REnabled)) f |= FRenderer;
+
+                var sc = Plugin.Cfg.sync;
+                byte x = 0;
+                bool hasColor = sc.syncColors && (n.G != null || n.SR != null);
+                Color col = n.G != null ? n.G.color : n.SR != null ? n.SR.color : default;
+                if (hasColor && (!n.Known || col != n.ColorValue)) x |= XColor;
+                Sprite spr = n.Img != null ? n.Img.sprite : n.SR != null ? n.SR.sprite : null;
+                string sprName = spr != null ? spr.name : "";
+                if (sc.syncSprites && (n.Img != null || n.SR != null) && (!n.Known || sprName != n.SpriteValue)) x |= XSprite;
+                bool lOn = n.L != null && n.L.enabled; float lI = n.L != null ? n.L.intensity : 0f; Color lC = n.L != null ? n.L.color : default;
+                if (sc.syncLights && n.L != null && (!n.Known || lOn != n.LightOn || Mathf.Abs(lI - n.LightIntensity) > 0.01f || lC != n.LightColor)) x |= XLight;
+                bool emit = n.PS != null && n.PS.isEmitting;
+                if (sc.syncParticles && n.PS != null && (!n.Known || emit != n.Emitting)) x |= XParticle;
+                // Material swaps: golden lever knob, the machine "burning" as a spin heats up, and the like.
+                string matName = null;
+                if (sc.syncMaterials && n.R != null && !(n.R is ParticleSystemRenderer))
+                {
+                    Material m0 = n.R.sharedMaterial;
+                    matName = m0 != null ? m0.name : "";
+                    if (!n.Known || matName != n.MaterialValue) x |= XMaterial;
+                }
+                if (x != 0) f |= FExtra;
                 if (f == 0) continue;
 
                 if (ms == null) { (ms, w) = Msg.Begin(MsgType.StationState); countPos = ms.Position; w.Write(0); }
@@ -138,6 +189,15 @@ namespace CloverPitCoop
                 if ((f & FActive) != 0) { w.Write(active); n.Active = active; }
                 if ((f & FText) != 0) { w.Write(text ?? ""); n.TextValue = text; }
                 if ((f & FRenderer) != 0) { w.Write(ren); n.REnabled = ren; }
+                if ((f & FExtra) != 0)
+                {
+                    w.Write(x);
+                    if ((x & XColor) != 0) { WriteColor(w, col); n.ColorValue = col; }
+                    if ((x & XSprite) != 0) { w.Write(sprName); n.SpriteValue = sprName; }
+                    if ((x & XLight) != 0) { w.Write(lOn); w.Write(lI); WriteColor(w, lC); n.LightOn = lOn; n.LightIntensity = lI; n.LightColor = lC; }
+                    if ((x & XParticle) != 0) { w.Write(emit); n.Emitting = emit; }
+                    if ((x & XMaterial) != 0) { w.Write(matName); n.MaterialValue = matName; }
+                }
                 n.Known = true;
                 count++;
                 if (ms.Length > 60000) { Flush(ms, w, countPos, count); ms = null; count = 0; }
@@ -167,6 +227,49 @@ namespace CloverPitCoop
             public Transform T;
             public TMP_Text Text;
             public Renderer R;
+            public UnityEngine.UI.Graphic G; // UI pieces toggled by enabled (e.g. the slot's title-logo RawImage)
+            public SpriteRenderer SR;
+            public UnityEngine.UI.Image Img;
+            public Light L;
+            public ParticleSystem PS;
+        }
+
+        private static void WriteColor(BinaryWriter w, Color c) { w.Write(c.r); w.Write(c.g); w.Write(c.b); w.Write(c.a); }
+        private static Color ReadColor(BinaryReader r) => new Color(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+        private static bool Finite(float v) => !float.IsNaN(v) && !float.IsInfinity(v) && Mathf.Abs(v) < 10000f;
+        private static bool Finite(Vector3 v) => Finite(v.x) && Finite(v.y) && Finite(v.z);
+        private static bool Finite(Quaternion q) => Finite(q.x) && Finite(q.y) && Finite(q.z) && Finite(q.w);
+        private static bool Finite(Color c) => Finite(c.r) && Finite(c.g) && Finite(c.b) && Finite(c.a);
+
+        private const int MaxTextLength = 4096;
+        // Rich-text tags that load assets by name or point at links; the game's own screen texts don't need them.
+        private static readonly System.Text.RegularExpressions.Regex BlockedTags = new System.Text.RegularExpressions.Regex(
+            @"</?\s*(font|material|link|page|a)\b[^>]*>", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+            System.TimeSpan.FromMilliseconds(50));
+
+        /// <summary>Text from the partner goes on our screen copies: bounded length, no asset-loading or link tags.</summary>
+        private static string SafeText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            if (text.Length > MaxTextLength) text = text.Substring(0, MaxTextLength);
+            try { return BlockedTags.Replace(text, ""); }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { return ""; }
+        }
+
+        private static Dictionary<string, Sprite> _sprites;
+        private static float _nextSpriteScan;
+
+        private static Sprite FindSprite(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            if (_sprites != null && _sprites.TryGetValue(name, out var s)) return s;
+            if (_sprites != null && Time.unscaledTime < _nextSpriteScan) return null; // rescans are costly: at most every 2 s
+            _nextSpriteScan = Time.unscaledTime + 2f;
+            _sprites = new Dictionary<string, Sprite>();
+            foreach (var sp in Resources.FindObjectsOfTypeAll<Sprite>())
+                if (sp != null && !_sprites.ContainsKey(sp.name)) _sprites[sp.name] = sp;
+            _sprites.TryGetValue(name, out s);
+            return s;
         }
 
         private readonly Dictionary<int, Target> _targets = new Dictionary<int, Target>();
@@ -184,10 +287,11 @@ namespace CloverPitCoop
 
         private static void Resolve(Target t)
         {
-            t.T = null; t.Text = null; t.R = null;
+            t.T = null; t.Text = null; t.R = null; t.G = null; t.SR = null; t.Img = null; t.L = null; t.PS = null;
             if (t.Prop < 0 || t.Prop >= RoomLayout.PropCount) return;
             Transform cur = RoomLayout.GetProp(t.Prop).copy;
             if (cur == null) return;
+            if (t.Path != ".")
             foreach (string seg in t.Path.Split('/'))
             {
                 string name = seg; int k = 0;
@@ -206,6 +310,11 @@ namespace CloverPitCoop
             t.T = cur;
             t.Text = cur.GetComponent<TMP_Text>();
             t.R = cur.GetComponent<Renderer>();
+            t.G = cur.GetComponent<UnityEngine.UI.Graphic>();
+            t.SR = cur.GetComponent<SpriteRenderer>();
+            t.Img = cur.GetComponent<UnityEngine.UI.Image>();
+            t.L = cur.GetComponent<Light>();
+            t.PS = cur.GetComponent<ParticleSystem>();
         }
 
         public void Receive(BinaryReader r)
@@ -215,22 +324,88 @@ namespace CloverPitCoop
             {
                 int id = r.ReadInt32();
                 byte f = r.ReadByte();
-                if (!_targets.TryGetValue(id, out var t)) { t = new Target { Prop = -1, Path = "" }; _targets[id] = t; }
-                if ((f & FDefine) != 0) { t.Prop = r.ReadInt32(); t.Path = r.ReadString(); Resolve(t); }
+                if (!_targets.TryGetValue(id, out var t) && id >= 0 && _targets.Count < MaxTargets) { t = new Target { Prop = -1, Path = "" }; _targets[id] = t; }
+                int prop = -1; string path = null;
+                if ((f & FDefine) != 0) { prop = r.ReadInt32(); path = r.ReadString(); }
                 Vector3 p = default, s = default; Quaternion q = default; bool act = false, ren = false; string text = null;
                 if ((f & FPose) != 0) { p = r.ReadVector3(); q = r.ReadQuaternion(); s = r.ReadVector3(); }
                 if ((f & FActive) != 0) act = r.ReadBoolean();
                 if ((f & FText) != 0) text = r.ReadString();
                 if ((f & FRenderer) != 0) ren = r.ReadBoolean();
+                byte x = 0; Color col = default, lC = default; string spr = null, mat = null; bool lOn = false, emit = false; float lI = 0f;
+                if ((f & FExtra) != 0)
+                {
+                    x = r.ReadByte();
+                    if ((x & XColor) != 0) col = ReadColor(r);
+                    if ((x & XSprite) != 0) spr = r.ReadString();
+                    if ((x & XLight) != 0) { lOn = r.ReadBoolean(); lI = r.ReadSingle(); lC = ReadColor(r); }
+                    if ((x & XParticle) != 0) emit = r.ReadBoolean();
+                    if ((x & XMaterial) != 0) mat = r.ReadString();
+                }
+                if (t == null) continue;
+                if ((f & FDefine) != 0 && path.Length <= 1024) { t.Prop = prop; t.Path = path; Resolve(t); }
                 if (t.T == null) continue;
-                if ((f & FPose) != 0) { t.T.localPosition = p; t.T.localRotation = q; t.T.localScale = s; }
+                if ((f & FPose) != 0 && Finite(p) && Finite(q) && Finite(s)) { t.T.localPosition = p; t.T.localRotation = q; t.T.localScale = s; }
                 if ((f & FActive) != 0 && t.T.gameObject.activeSelf != act) t.T.gameObject.SetActive(act);
-                if ((f & FText) != 0 && t.Text != null) t.Text.text = text;
+                if ((f & FText) != 0 && t.Text != null) t.Text.text = SafeText(text);
                 if ((f & FRenderer) != 0 && t.R != null && !IsHiddenOffStage(t.R)) t.R.enabled = ren;
+                else if ((f & FRenderer) != 0 && t.R == null && t.G != null && t.G.transform.position.magnitude <= 25f) t.G.enabled = ren;
+                if (x == 0) continue;
+                if ((x & XColor) != 0 && Finite(col)) { if (t.G != null) t.G.color = col; else if (t.SR != null) t.SR.color = col; }
+                if ((x & XSprite) != 0 && spr.Length <= 256)
+                {
+                    Sprite sp = spr.Length == 0 ? null : FindSprite(spr);
+                    if (sp != null || spr.Length == 0) { if (t.Img != null) t.Img.sprite = sp; else if (t.SR != null) t.SR.sprite = sp; }
+                }
+                if ((x & XMaterial) != 0 && t.R != null && mat.Length > 0 && mat.Length <= 256)
+                {
+                    Material cur = t.R.sharedMaterial;
+                    // Screens in the copy use their own partner textures: never swap those back.
+                    bool partnerScreen = cur != null && cur.name.Contains("(coop partner)");
+                    if (!partnerScreen && (cur == null || cur.name.Replace(" (Instance)", "") != mat.Replace(" (Instance)", "")))
+                    {
+                        Material found = PartnerView.FindMaterial(mat);
+                        if (found != null) t.R.sharedMaterial = found;
+                    }
+                }
+                if ((x & XLight) != 0 && t.L != null && Finite(lI) && Finite(lC)) { t.L.enabled = lOn; t.L.intensity = lI; t.L.color = lC; }
+                if ((x & XParticle) != 0 && t.PS != null && t.PS.transform.position.magnitude <= 25f)
+                {
+                    if (emit && !t.PS.isEmitting) t.PS.Play(false);
+                    else if (!emit && t.PS.isEmitting) t.PS.Stop(false, ParticleSystemStopBehavior.StopEmitting);
+                }
             }
         }
 
         // Parts we hid on purpose in the copy (the off-stage screen rig) stay hidden.
-        private static bool IsHiddenOffStage(Renderer r) => r.transform.position.magnitude > 25f;
+        private static bool IsHiddenOffStage(Renderer r) => r.transform.position.magnitude > 25f || r.bounds.center.magnitude > 25f;
+
+        // The copy's screen rig sits exactly on top of our own one, so anything of it that ends up off-stage
+        // (moved there by a synced pose, or switched on by a synced active state) would show on OUR slot screen.
+        // Sweep the whole copy a few times a second and keep every off-stage piece switched off.
+        private float _nextSweep;
+        private GameObject _sweptHalf;
+        private Renderer[] _sweepR;
+        private UnityEngine.UI.Graphic[] _sweepG;
+        private bool _sweepLogged;
+
+        private void LateUpdate()
+        {
+            GameObject half = RoomLayout.PartnerHalf;
+            if (half == null || Time.unscaledTime < _nextSweep) return;
+            _nextSweep = Time.unscaledTime + 0.1f;
+            if (half != _sweptHalf)
+            {
+                _sweptHalf = half;
+                _sweepR = half.GetComponentsInChildren<Renderer>(true);
+                _sweepG = half.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
+            }
+            int n = 0;
+            foreach (var r in _sweepR)
+                if (r != null && r.enabled && IsHiddenOffStage(r)) { r.enabled = false; n++; if (!_sweepLogged) Plugin.Log.LogInfo("StationSync: hid off-stage copy piece " + r.name); }
+            foreach (var g in _sweepG)
+                if (g != null && g.enabled && g.transform.position.magnitude > 25f) { g.enabled = false; n++; if (!_sweepLogged) Plugin.Log.LogInfo("StationSync: hid off-stage copy graphic " + g.name); }
+            if (n > 0) _sweepLogged = true;
+        }
     }
 }

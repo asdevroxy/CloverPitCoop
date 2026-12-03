@@ -25,6 +25,7 @@ namespace CloverPitCoop.Net
         public bool IsConnected => _partner.IsValid && _helloSeen;
         public string PartnerName { get; private set; } = "Partner";
         public string Status => _status;
+        public string PartnerId => _partner.IsValid ? "steam:" + _partner.Value : "";
 
         /// <summary>Raised when the partner's first packet arrives (so the session can say hello back).</summary>
         public event Action PartnerFound;
@@ -65,11 +66,11 @@ namespace CloverPitCoop.Net
                 Lobby? lobby = await SteamMatchmaking.CreateLobbyAsync(2);
                 if (!lobby.HasValue) { _status = "Could not create a Steam lobby."; return; }
                 Lobby l = lobby.Value;
-                l.SetFriendsOnly();
+                if (Plugin.Cfg.connection.steamLobbyFriendsOnly) l.SetFriendsOnly(); else l.SetPrivate(); // invite-only
                 l.SetJoinable(true);
                 l.SetData(LobbyKey, Plugin.Version);
                 _lobby = l;
-                _status = "Lobby ready. Invite a friend.";
+                _status = _readyStatus;
             }
             catch (Exception e) { _status = "Lobby error: " + e.Message; }
         }
@@ -86,7 +87,7 @@ namespace CloverPitCoop.Net
                     _status = $"Warning: host has mod {theirVersion}, you have {Plugin.Version}.";
                 Friend owner = lobby.Owner;
                 _partner = owner.Id;
-                PartnerName = owner.Name;
+                PartnerName = CoopSession.CleanName(owner.Name);
                 SteamNetworking.AllowP2PPacketRelay(true);
                 _status = "Joined " + PartnerName + "'s lobby. Connecting...";
                 PartnerFound?.Invoke();
@@ -102,8 +103,15 @@ namespace CloverPitCoop.Net
         private void OnMemberJoined(Lobby lobby, Friend friend)
         {
             if (!IsHost || !_lobby.HasValue || lobby.Id != _lobby.Value.Id || friend.Id == SteamClient.SteamId) return;
+            if (BanList.IsBanned("steam:" + friend.Id.Value))
+            {
+                // Steam lobbies can't kick, and a banned player would take the second seat: start a fresh lobby.
+                Plugin.Log.LogInfo("Steam: banned player tried to join; making a new lobby.");
+                ResetLobby("A banned player tried to join. New lobby ready: invite again.");
+                return;
+            }
             _partner = friend.Id;
-            PartnerName = friend.Name;
+            PartnerName = CoopSession.CleanName(friend.Name);
             SteamNetworking.AllowP2PPacketRelay(true);
             _status = PartnerName + " joined. Connecting...";
             PartnerFound?.Invoke();
@@ -119,7 +127,8 @@ namespace CloverPitCoop.Net
 
         private void OnSessionRequest(SteamId id)
         {
-            // Only accept the person in our lobby.
+            // Only accept the person in our lobby, and never a banned one.
+            if (BanList.IsBanned("steam:" + id.Value)) return;
             if (_lobby.HasValue && _lobby.Value.Members.Any(m => m.Id == id))
                 SteamNetworking.AcceptP2PSessionWithUser(id);
         }
@@ -132,7 +141,7 @@ namespace CloverPitCoop.Net
                 {
                     P2Packet? p = SteamNetworking.ReadP2PPacket(ch);
                     if (!p.HasValue) break;
-                    if (p.Value.SteamId != _partner) continue;
+                    if (p.Value.SteamId != _partner || BanList.IsBanned(PartnerId)) continue;
                     if (!_helloSeen) { _helloSeen = true; _status = "Connected to " + PartnerName; }
                     onMessage(p.Value.Data);
                 }
@@ -145,6 +154,30 @@ namespace CloverPitCoop.Net
             if (!_partner.IsValid) return;
             SteamNetworking.SendP2PPacket(_partner, message, message.Length, bulk ? ChannelBulk : ChannelMain, P2PSend.Reliable);
         }
+
+        public void DropPartner()
+        {
+            if (_partner.IsValid) SteamNetworking.CloseP2PSessionWithUser(_partner);
+            _partner = default;
+            _helloSeen = false;
+            if (IsHost) ResetLobby("Lobby ready. Invite a friend.");
+            else { _lobby?.Leave(); _lobby = null; _status = "Left the lobby."; }
+        }
+
+        /// <summary>Host: leave the current lobby (and whoever is in it) and open a new one.</summary>
+        private void ResetLobby(string readyStatus)
+        {
+            if (_partner.IsValid) SteamNetworking.CloseP2PSessionWithUser(_partner);
+            _partner = default;
+            _helloSeen = false;
+            _lobby?.Leave();
+            _lobby = null;
+            _readyStatus = readyStatus;
+            _status = "Making a new lobby...";
+            CreateLobby();
+        }
+
+        private string _readyStatus = "Lobby ready. Invite a friend.";
 
         public void Dispose()
         {

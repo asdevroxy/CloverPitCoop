@@ -64,6 +64,7 @@ namespace CloverPitCoop
             DontDestroyOnLoad(go);
             go.hideFlags = HideFlags.HideAndDontSave;
             Instance = go.AddComponent<CoopSession>();
+            Plugin.Cfg.Changed += Instance.OnConfigChanged;
             go.AddComponent<CoopUI>();
             go.AddComponent<SharedEconomy>();
             go.AddComponent<PartnerView>();
@@ -102,6 +103,11 @@ namespace CloverPitCoop
 
         private void OnSteamJoinRequested(Lobby lobby, SteamId friend)
         {
+            if (BanList.IsBanned("steam:" + friend.Value) || BanList.IsBanned("steam:" + lobby.Owner.Id.Value))
+            {
+                Toast("That player is on your ban list.");
+                return;
+            }
             Plugin.Log.LogInfo("Steam: join requested for lobby " + lobby.Id);
             Disconnect();
             var t = SteamTransport.Join(lobby);
@@ -109,8 +115,59 @@ namespace CloverPitCoop
             Transport = t;
         }
 
-        public void HostDirect(int port) { Disconnect(); Transport = TcpTransport.Host(port); }
-        public void JoinDirect(string ip, int port) { Disconnect(); Transport = TcpTransport.Join(ip, port); }
+        // ------------------------------------------------------------------ managing the partner
+
+        public enum RemoveKind { Kick, BanSession, BanPermanent }
+
+        /// <summary>Removes the partner. The host stays open for someone else; a client leaves.</summary>
+        public void RemovePartner(RemoveKind kind)
+        {
+            if (Transport == null) return;
+            string id = Transport.PartnerId;
+            string name = Partner.Name;
+            if (kind == RemoveKind.BanSession) BanList.BanSession(id);
+            if (kind == RemoveKind.BanPermanent) BanList.BanPermanent(id, name);
+            if (kind != RemoveKind.Kick && string.IsNullOrEmpty(id)) Toast("Couldn't tell who they are, so only kicked them.");
+
+            var (ms, w) = Msg.Begin(MsgType.Kick);
+            w.Write(kind == RemoveKind.Kick ? "kicked" : kind == RemoveKind.BanSession ? "banned for this session" : "banned");
+            Send(ms);
+            ITransport t = Transport;
+            if (HelloReceived) Unlink(kind == RemoveKind.Kick ? $"Kicked {name}." : $"Banned {name}" + (kind == RemoveKind.BanPermanent ? "." : " for this session."));
+            StartCoroutine(DropSoon(t)); // give the kick message a moment to arrive
+            if (!t.IsHost) { Transport = null; }
+        }
+
+        private System.Collections.IEnumerator DropSoon(ITransport t)
+        {
+            float until = Time.unscaledTime + 0.5f;
+            while (Time.unscaledTime < until) yield return null;
+            try
+            {
+                if (t.IsHost) t.DropPartner();
+                else t.Dispose();
+            }
+            catch (Exception e) { Plugin.Log.LogWarning("Dropping partner: " + e.Message); }
+        }
+
+        public void HostDirect(int port) { Disconnect(); Transport = TcpTransport.Host(port, Plugin.Cfg.connection.directPassword); }
+        public void JoinDirect(string ip, int port) { Disconnect(); Transport = TcpTransport.Join(ip, port, Plugin.Cfg.connection.directPassword); }
+
+                private float _lastRelink = -999f;
+        private float _lastStationResend = -999f;
+        private bool _versionWarned;
+
+        /// <summary>Partner gone but the transport stays open: forget their state and keep saying hello, so they can come back.</summary>
+        private void Unlink(string why)
+        {
+            HelloReceived = false;
+            PartnerDied = false;
+            GameRules.ResetDoor();
+            _deferred.Clear();
+            Partner = new PartnerState();
+            Plugin.Cfg.SetHostShared(null); // back to our own settings
+            Toast(why);
+        }
 
         public void Disconnect()
         {
@@ -120,10 +177,12 @@ namespace CloverPitCoop
             }
             Transport = null;
             HelloReceived = false;
+            Plugin.Cfg?.SetHostShared(null);
             PartnerDied = false;
             GameRules.ResetDoor();
             _deferred.Clear();
             Partner = new PartnerState();
+            _versionWarned = false;
         }
 
         // ------------------------------------------------------------------ loop
@@ -142,9 +201,13 @@ namespace CloverPitCoop
                 SayHello();
             }
 
+            // Partner lost: the transport says so, or nothing has arrived for a while (crash, frozen game).
+            if (HelloReceived && (!Transport.IsConnected || (Partner.LastStatusTime > 0f && now - Partner.LastStatusTime > Plugin.Cfg.sync.partnerTimeoutSeconds)))
+                Unlink(Transport.IsConnected ? Partner.Name + " stopped responding." : Partner.Name + " disconnected.");
+
             if (IsLinked && now >= _nextStatus)
             {
-                _nextStatus = now + 1f / 15f;
+                _nextStatus = now + 1f / Plugin.Cfg.sync.statusPerSecond;
                 SendStatus();
             }
 
@@ -152,7 +215,11 @@ namespace CloverPitCoop
         }
 
         /// <summary>Runs queued remote actions (e.g. the partner cleared the deadline) once it's safe to touch the game.</summary>
-        public void Defer(Action a, bool anyPhase = false) => _deferred.Add((a, anyPhase));
+        public void Defer(Action a, bool anyPhase = false)
+        {
+            if (_deferred.Count >= 64) { Plugin.Log.LogWarning("Co-op: too many queued partner actions, dropping one."); return; }
+            _deferred.Add((a, anyPhase));
+        }
 
         private void RunDeferred()
         {
@@ -171,8 +238,8 @@ namespace CloverPitCoop
         public void Toast(string text)
         {
             _toasts.Add(text);
-            if (_toasts.Count > 4) _toasts.RemoveAt(0);
-            _toastUntil = Time.unscaledTime + 6f;
+            while (_toasts.Count > Plugin.Cfg.ui.maxToasts) _toasts.RemoveAt(0);
+            _toastUntil = Time.unscaledTime + Plugin.Cfg.ui.toastSeconds;
             Plugin.Log.LogInfo("[toast] " + text);
         }
 
@@ -185,6 +252,20 @@ namespace CloverPitCoop
             if (Transport == null) return;
             try { Transport.Send(ms.ToArray(), bulk); }
             catch (Exception e) { Plugin.Log.LogWarning("Send failed: " + e.Message); }
+        }
+
+        /// <summary>Host: our rules and layout are the ones both players use.</summary>
+        public void SendSettings()
+        {
+            if (!IsHost || !IsLinked) return;
+            var (ms, w) = Msg.Begin(MsgType.Settings);
+            w.Write(Plugin.Cfg.SharedJson());
+            Send(ms);
+        }
+
+        private void OnConfigChanged()
+        {
+            if (IsHost && IsLinked) SendSettings();
         }
 
         private void SayHello()
@@ -222,27 +303,71 @@ namespace CloverPitCoop
 
         private void Handle(byte[] data)
         {
+            try { HandleUnsafe(data); }
+            catch (Exception e) { Plugin.Log.LogWarning("Co-op: bad message from partner skipped: " + e.Message); }
+        }
+
+        /// <summary>Partner names end up in UI text: no rich-text tags, sane length.</summary>
+        public static string CleanName(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return "Partner";
+            if (n.Length > 256) n = n.Substring(0, 256);
+            var sb = new System.Text.StringBuilder(n.Length);
+            foreach (char ch in n)
+            {
+                if (ch == '<' || ch == '>') continue;                                  // no rich-text tags
+                sb.Append(char.IsControl(ch) ? ' ' : ch); // no \r, \n, tabs... (names go into the ban file, one per line)
+            }
+            n = sb.ToString().Trim();
+            if (n.Length > 32) n = n.Substring(0, 32);
+            return n.Length == 0 ? "Partner" : n;
+        }
+
+        private static bool Finite(Vector3 v) => !(float.IsNaN(v.x) || float.IsNaN(v.y) || float.IsNaN(v.z) || float.IsInfinity(v.x) || float.IsInfinity(v.y) || float.IsInfinity(v.z));
+
+        private void HandleUnsafe(byte[] data)
+        {
             if (data == null || data.Length == 0) return;
             using (var r = new BinaryReader(new MemoryStream(data)))
             {
                 var type = (MsgType)r.ReadByte();
+                // Nothing but the hello counts until the handshake (and its version check) has passed.
+                if (!HelloReceived && type != MsgType.Hello) return;
                 switch (type)
                 {
                     case MsgType.Hello:
-                        Partner.Name = r.ReadString();
-                        Partner.ModVersion = r.ReadString();
-                        bool first = !HelloReceived;
-                        HelloReceived = true;
-                        if (first)
+                    {
+                        string name = CleanName(r.ReadString());
+                        string version = r.ReadString();
+                        // Every release changes the messages, so both players must run the same mod version.
+                        if (version != Plugin.Version && Plugin.Cfg.sync.requireSameModVersion)
                         {
-                            SayHello(); // make sure they got ours too
-                            Toast(Partner.Name + " connected" + (Partner.ModVersion != Plugin.Version ? $" (mod {Partner.ModVersion}, you have {Plugin.Version}!)" : "."));
-                            SharedEconomy.Instance?.OnLinked();
-                            GameRules.OnLinked();
-                            PartnerView.Instance?.OnLinked();
-                            StationSync.Instance?.OnLinked();
+                            if (!_versionWarned) { _versionWarned = true; Toast($"{name} has co-op mod {CleanName(version)}, you have {Plugin.Version}. Both players need the same version."); }
+                            return;
                         }
+                        // On Steam, show the name Steam vouches for, not the one the partner typed into their hello.
+                        if (Transport is SteamTransport && !string.IsNullOrEmpty(Transport.PartnerName)) name = Transport.PartnerName;
+                        Partner.Name = name;
+                        Partner.ModVersion = CleanName(version);
+                        bool first = !HelloReceived;
+                        // A hello while already linked means the partner restarted their side: link again (rate-limited,
+                        // so the two hellos can't ping-pong forever).
+                        if (!first && Time.unscaledTime - _lastRelink < 3f) break;
+                        HelloReceived = true;
+                        _lastRelink = Time.unscaledTime;
+                        Partner.LastStatusTime = Time.unscaledTime;
+                        SayHello(); // make sure they got ours too
+                        if (first) Toast(Partner.Name + " connected.");
+                        if (IsHost) SendSettings();
+                        SharedEconomy.Instance?.OnLinked();
+                        GameRules.OnLinked();
+                        PartnerView.Instance?.OnLinked();
+                        StationSync.Instance?.OnLinked();
+                        // Station data rides Steam's unordered bulk channel, so some of it can beat the hello here and is
+                        // ignored (nothing counts before the handshake). Ask for a full copy now that we're linked.
+                        if (first) Send(Msg.Begin(MsgType.StationRequest).ms);
                         break;
+                    }
 
                     case MsgType.Status:
                         Partner.InRun = r.ReadBoolean();
@@ -252,8 +377,9 @@ namespace CloverPitCoop
                         Partner.HasDoorKey = r.ReadBoolean();
                         Partner.ReadyToDie = r.ReadBoolean();
                         Partner.Phase = r.ReadInt32();
-                        Partner.CamPos = r.ReadVector3();
-                        Partner.CamRot = r.ReadQuaternion();
+                        Vector3 cp = r.ReadVector3();
+                        Quaternion cr = r.ReadQuaternion();
+                        if (Finite(cp) && Finite(new Vector3(cr.x, cr.y, cr.z)) && !float.IsNaN(cr.w)) { Partner.CamPos = cp; Partner.CamRot = cr; }
                         Partner.LastStatusTime = Time.unscaledTime;
                         break;
 
@@ -263,10 +389,41 @@ namespace CloverPitCoop
                     case MsgType.SkeletonPiece: GameRules.ReceiveSkeletonPiece(r); break;
                     case MsgType.MemoryCard: GameRules.ReceiveMemoryCard(r); break;
                     case MsgType.Charms: PartnerView.Instance?.ReceiveCharms(r); break;
+                    case MsgType.Card: PartnerView.Instance?.ReceiveCard(r); break;
                     case MsgType.ScreenFrame: PartnerView.Instance?.ReceiveScreen(r); break;
                     case MsgType.StationState: StationSync.Instance?.Receive(r); break;
-                    case MsgType.StationRequest: StationSync.Instance?.ResendAll(); break;
+                    case MsgType.StationRequest:
+                        // A full resend is big: at most one every 2 seconds, however often the partner asks.
+                        if (Time.unscaledTime - _lastStationResend < 2f) break;
+                        _lastStationResend = Time.unscaledTime;
+                        StationSync.Instance?.ResendAll();
+                        break;
                     case MsgType.DoorReady: GameRules.ReceiveDoorReady(r); break;
+                    case MsgType.Sound: PartnerSounds.Receive(r); break;
+                    case MsgType.Kick:
+                    {
+                        string reason = CleanName(r.ReadString());
+                        string who = Partner.Name;
+                        if (IsHost)
+                        {
+                            // The client left (or blocked us): keep hosting for someone else.
+                            if (HelloReceived) Unlink($"{who} left the game.");
+                            Transport.DropPartner();
+                            return;
+                        }
+                        Disconnect();
+                        Toast($"{who} removed you from the game ({reason}).");
+                        return;
+                    }
+                    case MsgType.Settings:
+                    {
+                        string json = r.ReadString();
+                        if (IsHost || json.Length > 65536) break;
+                        bool firstTime = !Plugin.Cfg.UsingHostSettings;
+                        Plugin.Cfg.SetHostShared(json); // in memory only: our own file is left alone
+                        if (firstTime) Toast($"Playing by {Partner.Name}'s rules and layout.");
+                        break;
+                    }
                     default: Plugin.Log.LogWarning("Unknown message " + type); break;
                 }
             }

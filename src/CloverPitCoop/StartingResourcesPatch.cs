@@ -17,7 +17,7 @@ namespace CloverPitCoop
 
         private static void Postfix(GameplayData __instance)
         {
-            int m = Plugin.Cfg.StartingResourcesMultiplier.Value;
+            int m = Plugin.Cfg.rules.startingResourcesMultiplier;
             Coins(__instance) *= m;
             Tickets(__instance) *= m;
             Deposit(__instance) *= m; // vanilla starts with 30 already deposited -> 60
@@ -30,7 +30,7 @@ namespace CloverPitCoop
     {
         private static bool Prefix(ref bool __result)
         {
-            __result = GameplayData.DepositGet() > 30 * Plugin.Cfg.StartingResourcesMultiplier.Value;
+            __result = GameplayData.DepositGet() > Plugin.Cfg.rules.vanillaStartingDeposit * Plugin.Cfg.rules.startingResourcesMultiplier;
             return false;
         }
     }

@@ -15,6 +15,14 @@ namespace CloverPitCoop
 
         // ------------------------------------------------------------------ helpers
 
+        /// <summary>Enum names from the network: only real, named values (no "12345" numbers the game has never heard of).</summary>
+        public static bool TryParseId<T>(string name, out T id) where T : struct
+        {
+            id = default;
+            if (string.IsNullOrEmpty(name) || name.Length > 64 || char.IsDigit(name[0]) || name[0] == '-') return false;
+            return Enum.TryParse(name, false, out id) && Enum.IsDefined(typeof(T), id);
+        }
+
         public static bool IsSafeToApplyRemote()
         {
             if (GameplayMaster.instance == null) return false;
@@ -47,11 +55,10 @@ namespace CloverPitCoop
         {
             private static void Postfix(BigInteger debtIndex, ref BigInteger __result)
             {
-                if (!Plugin.Cfg.Enabled.Value) return;
-                __result *= Plugin.Cfg.DebtMultiplier.Value;
+                __result *= Plugin.Cfg.rules.debtMultiplier;
                 // Charms like Limbo change the debt on one side only. The client uses the host's current debt so
                 // both ATMs agree on when the deadline is cleared.
-                if (Linked && !CoopSession.IsHost && S.Partner.Debt.Sign > 0 && debtIndex == S.Partner.DebtIndex && debtIndex == GameplayData.DebtIndexGet())
+                if (Plugin.Cfg.rules.clientUsesHostDebt && Linked && !CoopSession.IsHost && S.Partner.Debt.Sign > 0 && debtIndex == S.Partner.DebtIndex && debtIndex == GameplayData.DebtIndexGet())
                     __result = S.Partner.Debt;
             }
         }
@@ -73,22 +80,8 @@ namespace CloverPitCoop
         {
             private static void Postfix(ref int __result)
             {
-                if (_inAtmText && Linked && S.Partner.InRun) __result += Mathf.Max(0, S.Partner.RoundsLeft);
+                if (_inAtmText && Plugin.Cfg.rules.atmShowsCombinedRounds && Linked && S.Partner.InRun) __result += Mathf.Max(0, S.Partner.RoundsLeft);
             }
-        }
-
-        // ------------------------------------------------------------------ deadline bonus x2 (paid once, by the host)
-
-        [HarmonyPatch(typeof(GameplayData), nameof(GameplayData.DeadlineReward_CoinsGet), typeof(BigInteger))]
-        private static class BonusCoinsPatch
-        {
-            private static void Postfix(ref BigInteger __result) { if (Plugin.Cfg.Enabled.Value) __result *= Plugin.Cfg.DeadlineBonusMultiplier.Value; }
-        }
-
-        [HarmonyPatch(typeof(GameplayData), nameof(GameplayData.DeadlineReward_CloverTickets))]
-        private static class BonusTicketsPatch
-        {
-            private static void Postfix(ref long __result) { if (Plugin.Cfg.Enabled.Value) __result *= Plugin.Cfg.DeadlineBonusMultiplier.Value; }
         }
 
         // ------------------------------------------------------------------ lose together
@@ -100,7 +93,7 @@ namespace CloverPitCoop
             private static void Postfix(bool considerRounds, ref bool __result)
             {
                 if (considerRounds && !__result) LocalReadyToDie = false;
-                if (!__result || !considerRounds || !Linked || !S.Partner.InRun) return;
+                if (!__result || !considerRounds || !Linked || !S.Partner.InRun || !Plugin.Cfg.rules.waitForPartnerRoundsBeforeDying) return;
                 // Out of rounds but the partner can still win coins for the shared pool: wait for them.
                 // The game counts a round as used the moment it starts, so a partner spinning their last round
                 // shows 0 rounds left: they're still playing until their round is over.
@@ -130,7 +123,7 @@ namespace CloverPitCoop
 
             private static bool Prefix(GameplayMaster __instance, bool callLastChanceCallback, ref bool __result)
             {
-                if (!Linked || CoopSession.ApplyingRemote || S.PartnerDied || !S.Partner.InRun) return true;
+                if (!Linked || CoopSession.ApplyingRemote || S.PartnerDied || !S.Partner.InRun || !Plugin.Cfg.rules.holdDeathForPartnerLastChance) return true;
                 // Our own last chance (Ankh, Book of Ra...) goes first: the game handles it inside DieTry.
                 if (callLastChanceCallback && __instance.onDeathLastChance != null) return true;
                 // Partner is also done (or already dying): the run is over.
@@ -144,14 +137,14 @@ namespace CloverPitCoop
 
             private static void Postfix(bool __result)
             {
-                if (!__result || CoopSession.ApplyingRemote || !Linked) return;
+                if (!__result || CoopSession.ApplyingRemote || !Linked || !Plugin.Cfg.rules.loseTogether) return;
                 S.Send(Msg.Begin(MsgType.GameOver).ms);
             }
         }
 
         public static void ReceiveGameOver()
         {
-            if (S == null) return;
+            if (S == null || !Plugin.Cfg.rules.loseTogether) return;
             S.PartnerDied = true;
             S.Toast(S.Partner.Name + " is out. The run is lost.");
             S.Defer(() =>
@@ -171,7 +164,7 @@ namespace CloverPitCoop
             private static float _nextToast;
             private static void Postfix(ref bool __result)
             {
-                if (_rawDoorCheck || !__result || !Linked) return;
+                if (_rawDoorCheck || !__result || !Linked || !Plugin.Cfg.rules.doorNeedsBothKeys) return;
                 if (!S.Partner.HasDoorKey)
                 {
                     __result = false;
@@ -200,8 +193,8 @@ namespace CloverPitCoop
         {
             private static bool Prefix()
             {
-                if (_doorGo || !Linked) return true;
-                if (!LocalHasDoorKey() || !S.Partner.HasDoorKey) return true; // locked: the game shows its usual dialogue
+                if (_doorGo || !Linked || !Plugin.Cfg.rules.doorNeedsBothClicks) return true;
+                if (!LocalHasDoorKey() || (Plugin.Cfg.rules.doorNeedsBothKeys && !S.Partner.HasDoorKey)) return true; // locked: the game shows its usual dialogue
                 if (LocalAtDoor)
                 {
                     LocalAtDoor = false;
@@ -243,15 +236,61 @@ namespace CloverPitCoop
         {
             private static bool Prefix()
             {
-                if (!Linked || S.Partner.Phase != (int)GameplayMaster.GamePhase.gambling) return true;
+                if (!Linked || !Plugin.Cfg.rules.holdDeadlineWhilePartnerSpins || !S.Partner.InRun || S.Partner.Phase != (int)GameplayMaster.GamePhase.gambling) return true;
                 if (Time.unscaledTime > _nextDeadlineToast) { _nextDeadlineToast = Time.unscaledTime + 15f; S.Toast($"Deadline paid. Waiting for {S.Partner.Name} to finish their round..."); }
                 return false; // the ATM tries again every frame, so it goes ahead once their round is over
+            }
+
+            /// <summary>The cutscene really starts: note what the vanilla (once-per-team) bonus will be.</summary>
+            private static void Postfix()
+            {
+                if (!ATMScript.DebtClearCutsceneIsPlaying()) return;
+                _cutsceneDebtIndex = GameplayData.DebtIndexGet();
+                _cutsceneRoundsLeft = Mathf.Max(GameplayData.RoundsLeftToDeadline(), 0);
+                _baseTicketsPending = _baseInterestPending = Linked && !CoopSession.IsHost;
+            }
+        }
+
+        // ------------------------------------------------------------------ deadline bonus: once for the team, charms for everyone
+        //
+        // The deadline clears on both PCs (the deposit is shared), so both run the deadline cutscene and both
+        // players' charms (Clover Pot, Hourglass, modified-charm ticket bonuses, Jimbo...) proc on their own PC and
+        // reach the shared pool as normal deltas. Only the vanilla part of the bonus (interest from the debt level,
+        // tickets for the rounds left) is the team's, paid by the host: the client skips just that part.
+
+        private static BigInteger _cutsceneDebtIndex;
+        private static int _cutsceneRoundsLeft;
+        private static bool _baseTicketsPending, _baseInterestPending;
+
+        private static bool ClientInCutscene => Linked && !CoopSession.IsHost && ATMScript.DebtClearCutsceneIsPlaying();
+
+        [HarmonyPatch(typeof(GameplayData), nameof(GameplayData.CloverTicketsAdd))]
+        private static class DeadlineTicketsPatch
+        {
+            private static void Prefix(ref long value, bool addToStats)
+            {
+                if (!_baseTicketsPending || !addToStats || !ClientInCutscene) return;
+                _baseTicketsPending = false;
+                long baseTickets = GameplayData.DeadlineReward_CloverTickets(_cutsceneRoundsLeft);
+                value = Math.Max(0L, value - baseTickets); // keep our charms' extra tickets
+            }
+        }
+
+        [HarmonyPatch(typeof(GameplayData), nameof(GameplayData.InterestEarnedGrow_Manual))]
+        private static class DeadlineInterestPatch
+        {
+            private static bool Prefix(BigInteger value)
+            {
+                if (!_baseInterestPending || !ClientInCutscene) return true;
+                if (value != GameplayData.DeadlineReward_CoinsGet(_cutsceneDebtIndex)) return true;
+                _baseInterestPending = false;
+                return false; // the host pays the debt-level interest for the team
             }
         }
 
         // ------------------------------------------------------------------ shared skeleton
 
-        private static bool IsSkeleton(PowerupScript.Identifier id)
+        internal static bool IsSkeleton(PowerupScript.Identifier id)
         {
             PowerupScript p = PowerupScript.GetPowerup_Quick(id);
             return p != null && p.category == PowerupScript.Category.skeleton;
@@ -262,7 +301,7 @@ namespace CloverPitCoop
         {
             private static void Postfix(PowerupScript.Identifier identifier, bool isInitializationCall, bool __result)
             {
-                if (!__result || isInitializationCall || CoopSession.ApplyingRemote || !Linked) return;
+                if (!__result || isInitializationCall || CoopSession.ApplyingRemote || !Linked || !Plugin.Cfg.rules.sharedSkeleton) return;
                 if (IsSkeleton(identifier)) SendSkeletonPiece(identifier);
             }
         }
@@ -273,7 +312,7 @@ namespace CloverPitCoop
         {
             private static bool Prefix(PowerupScript.Identifier identifier, bool isInitializationCall, ref bool __result)
             {
-                if (isInitializationCall || !Plugin.Cfg.Enabled.Value) return true;
+                if (isInitializationCall || !Plugin.Cfg.rules.lockEquippedLimbs) return true;
                 if (IsSkeleton(identifier) && PowerupScript.IsEquipped(identifier)) { __result = false; return false; }
                 return true;
             }
@@ -284,7 +323,7 @@ namespace CloverPitCoop
         {
             private static bool Prefix(PowerupScript.Identifier identifier, bool isInitializationCall, ref bool __result)
             {
-                if (isInitializationCall || !Plugin.Cfg.Enabled.Value) return true;
+                if (isInitializationCall || !Plugin.Cfg.rules.lockEquippedLimbs) return true;
                 if (IsSkeleton(identifier) && PowerupScript.IsEquipped(identifier)) { __result = false; return false; }
                 return true;
             }
@@ -299,6 +338,7 @@ namespace CloverPitCoop
 
         private static void SendAllSkeletonPieces()
         {
+            if (!Plugin.Cfg.rules.sharedSkeleton || GameplayData.Instance == null) return;
             foreach (var p in PowerupScript.list_EquippedSkeleton)
                 if (p != null) SendSkeletonPiece(p.identifier);
         }
@@ -306,7 +346,7 @@ namespace CloverPitCoop
         public static void ReceiveSkeletonPiece(BinaryReader r)
         {
             string name = r.ReadString();
-            if (!Enum.TryParse(name, out PowerupScript.Identifier id)) return;
+            if (!Plugin.Cfg.rules.sharedSkeleton || !TryParseId(name, out PowerupScript.Identifier id) || !IsSkeleton(id)) return;
             S.Defer(() =>
             {
                 if (PowerupScript.IsEquipped(id)) return;
@@ -347,7 +387,7 @@ namespace CloverPitCoop
             private static bool Prefix(ref RunModifierScript.Identifier identifier, ref bool setByPlayer, out bool __state)
             {
                 __state = false;
-                if (CoopSession.ApplyingRemote || !Linked || CoopSession.IsHost) return true;
+                if (CoopSession.ApplyingRemote || !Linked || CoopSession.IsHost || !Plugin.Cfg.rules.shareHostMemoryCard) return true;
                 // The client always plays the host's card, and its setup (e.g. Class Dunce halving 2 symbols) runs once.
                 if (_cardAppliedRun != null && _cardAppliedRun == GameplayData.Instance) return false;
                 if (_hostCard.HasValue)
@@ -365,7 +405,7 @@ namespace CloverPitCoop
             private static void Postfix(RunModifierScript.Identifier identifier, bool __state)
             {
                 if (__state) RunModifierScript.OnRunModifierSet(identifier);
-                if (CoopSession.IsHost && Linked && !CoopSession.ApplyingRemote) SendMemoryCard(identifier);
+                if (CoopSession.IsHost && Linked && !CoopSession.ApplyingRemote && Plugin.Cfg.rules.shareHostMemoryCard) SendMemoryCard(identifier);
             }
         }
 
@@ -388,13 +428,14 @@ namespace CloverPitCoop
             private static void Postfix((BigInteger c, BigInteger d, long t) __state)
             {
                 var g = GameplayData.Instance;
-                if (g == null || !Plugin.Cfg.Enabled.Value) return;
-                if (Linked && !CoopSession.IsHost)
+                if (g == null) return;
+                if (Linked && !CoopSession.IsHost && Plugin.Cfg.rules.shareHostMemoryCard)
                 {
                     FCoins(g) = __state.c; FDeposit(g) = __state.d; FTickets(g) = __state.t;
                     return;
                 }
-                int m = Plugin.Cfg.StartingResourcesMultiplier.Value;
+                if (!Plugin.Cfg.rules.scaleMemoryCardGrants) return;
+                int m = Plugin.Cfg.rules.startingResourcesMultiplier;
                 BigInteger dc = FCoins(g) - __state.c;
                 long dt = FTickets(g) - __state.t;
                 if (dc.Sign > 0) FCoins(g) += dc * (m - 1);
@@ -410,11 +451,18 @@ namespace CloverPitCoop
         [HarmonyPatch(typeof(GameplayData), nameof(GameplayData.InterestEarnedGrow))]
         private static class InterestsGrowPatch
         {
+            private static bool Prefix()
+            {
+                // The client's per-deadline "Interests Grow" payout is the host's job.
+                if (ClientInCutscene && GameplayData.RunModifier_GetCurrent() == RunModifierScript.Identifier.interestsGrow) return false;
+                return true;
+            }
+
             private static void Postfix()
             {
-                if (!Plugin.Cfg.Enabled.Value || (Linked && !CoopSession.IsHost)) return;
+                if (!Plugin.Cfg.rules.interestsGrowPaysForBoth || (Linked && !CoopSession.IsHost)) return;
                 if (GameplayData.RunModifier_GetCurrent() != RunModifierScript.Identifier.interestsGrow || !ATMScript.DebtClearCutsceneIsPlaying()) return;
-                GameplayData.InterestEarnedGrow_Manual(GameplayData.InterestEarnedHypotetically() * (Plugin.Cfg.DeadlineBonusMultiplier.Value - 1));
+                GameplayData.InterestEarnedGrow_Manual(GameplayData.InterestEarnedHypotetically());
             }
         }
 
@@ -427,10 +475,10 @@ namespace CloverPitCoop
 
         public static void ReceiveMemoryCard(BinaryReader r)
         {
-            if (CoopSession.IsHost) return;
+            if (CoopSession.IsHost || !Plugin.Cfg.rules.shareHostMemoryCard) return;
             string name = r.ReadString();
             if (name.Length == 0) { _hostCard = null; return; } // host started a new run and hasn't picked yet
-            if (!Enum.TryParse(name, out RunModifierScript.Identifier id)) return;
+            if (!TryParseId(name, out RunModifierScript.Identifier id)) return;
             _hostCard = id;
             if (GameplayData.Instance == null) return;
             if (GameplayData.RunModifier_AlreadyPicked() || _cardAppliedRun == GameplayData.Instance)

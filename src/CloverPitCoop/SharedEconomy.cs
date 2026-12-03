@@ -25,6 +25,8 @@ namespace CloverPitCoop
         private BigInteger _coins, _deposit, _interest;
         private long _tickets;
         private bool _waitingForSnapshot;
+        private float _waitSince;
+        private float _lastSnapshotAnswer = -999f;
 
         private void Awake() => Instance = this;
 
@@ -53,19 +55,15 @@ namespace CloverPitCoop
                 }
                 return;
             }
+            if (_waitingForSnapshot && S != null && S.IsLinked && Time.unscaledTime - _waitSince > 5f) RequestSnapshot(); // lost, or the host wasn't in a run yet
             if (run == null || S == null || !S.IsLinked || _waitingForSnapshot) return;
 
             BigInteger dc = Coins(run) - _coins, dd = Deposit(run) - _deposit, di = Interest(run) - _interest;
             long dt = Tickets(run) - _tickets;
             if (dc.IsZero && dd.IsZero && di.IsZero && dt == 0) return;
 
-            // The deadline-clear cutscene plays on both PCs (the shared deposit reaches the debt on both). Its
-            // bonus tickets/interest are paid once, by the host; the client's copy of that bonus is undone here.
-            if (!CoopSession.IsHost && ATMScript.DebtClearCutsceneIsPlaying())
-            {
-                Coins(run) = _coins; Deposit(run) = _deposit; Interest(run) = _interest; Tickets(run) = _tickets;
-                return;
-            }
+            // The deadline-clear cutscene plays on both PCs. Its vanilla bonus is paid once, by the host (the client
+            // skips it in GameRules); charm procs on either PC are real gains and are shared like any other change.
 
             var (ms, w) = Msg.Begin(MsgType.EconomyDelta);
             w.WriteBig(dc); w.WriteBig(dd); w.WriteBig(di); w.Write(dt);
@@ -98,6 +96,7 @@ namespace CloverPitCoop
         {
             if (GameplayData.Instance == null) return;
             _waitingForSnapshot = true;
+            _waitSince = Time.unscaledTime;
             var (ms, w) = Msg.Begin(MsgType.EconomySnapshot);
             w.Write(false); // request
             S.Send(ms);
@@ -120,7 +119,12 @@ namespace CloverPitCoop
             bool isData = r.ReadBoolean();
             if (!isData)
             {
-                if (CoopSession.IsHost) SendSnapshot();
+                // Answer requests at most once a second, however often the partner asks.
+                if (CoopSession.IsHost && Time.unscaledTime - _lastSnapshotAnswer >= 1f)
+                {
+                    _lastSnapshotAnswer = Time.unscaledTime;
+                    SendSnapshot();
+                }
                 return;
             }
             if (CoopSession.IsHost) return; // only the host's numbers count

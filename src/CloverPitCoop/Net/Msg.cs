@@ -9,7 +9,7 @@ namespace CloverPitCoop.Net
     internal enum MsgType : byte
     {
         Hello = 1,          // name, mod version
-        Status = 2,         // ~15 Hz: where I am and the per-player numbers the partner needs
+        Status = 2,         // ~30 Hz (config): where I am and the per-player numbers the partner needs
         EconomyDelta = 3,   // change to the shared pool made on the sender's side
         EconomySnapshot = 4,// host -> client: authoritative shared pool
         DebtNext = 5,       // sender cleared the deadline
@@ -21,6 +21,10 @@ namespace CloverPitCoop.Net
         StationState = 11,  // changed parts of the sender's station (poses, on/off, texts)
         StationRequest = 12,// please resend your whole station state
         DoorReady = 13,     // sender clicked the door (true) or cancelled (false)
+        Sound = 14,         // a sound the sender's station made (the partner plays it from that spot)
+        Kick = 16,          // "you've been removed" (kick / ban), with a reason; the receiver disconnects
+        Card = 17,          // the memory card on the sender's altar: id + holographic (foil) level
+        Settings = 15,      // host -> client: the host's rules and layout (JSON), used for this session only
     }
 
     internal static class Msg
@@ -43,6 +47,7 @@ namespace CloverPitCoop.Net
         public static BigInteger ReadBig(this BinaryReader r)
         {
             int n = r.ReadUInt16();
+            if (n > 256) throw new InvalidDataException("number too large"); // ~10^616: far beyond anything a run reaches
             return new BigInteger(r.ReadBytes(n));
         }
 

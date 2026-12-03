@@ -12,7 +12,7 @@ namespace CloverPitCoop
     {
         public const string Guid = "cloverpit.coop";
         public const string Name = "CloverPit Co-op";
-        public const string Version = "0.8.4";
+        public const string Version = "0.9.4";
 
         internal static ManualLogSource Log;
         internal static CoopConfig Cfg;
@@ -26,8 +26,9 @@ namespace CloverPitCoop
         {
             Instance = this;
             Log = Logger;
-            Cfg = new CoopConfig(Config);
-            if (!Cfg.Enabled.Value)
+            Cfg = CoopConfig.Load(Path.Combine(Paths.ConfigPath, "CloverPitCoop.json"));
+            Cfg.Changed += RoomLayout.Reapply;
+            if (!Cfg.general.enabled)
             {
                 Log.LogInfo("Co-op disabled in config.");
                 return;
@@ -52,17 +53,17 @@ namespace CloverPitCoop
             try
             {
                 RoomLayout.Build();
-                if (Cfg.DumpOnLoad.Value) RoomDebug.DumpRoom();
+                if (Cfg.debug.dumpRoomOnLoad) RoomDebug.DumpRoom();
             }
             catch (Exception e) { Log.LogError("Room layout failed: " + e); }
         }
 
-        // Editing the .cfg while the game runs re-applies the room layout, so positions can be tuned live.
+        // Editing the JSON while the game runs reloads it (and re-applies the room layout), so things can be tuned live.
         private void WatchConfigFile()
         {
             try
             {
-                string path = Config.ConfigFilePath;
+                string path = Path.Combine(Paths.ConfigPath, "CloverPitCoop.json");
                 _cfgWatcher = new FileSystemWatcher(Path.GetDirectoryName(path), Path.GetFileName(path));
                 _cfgWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size;
                 _cfgWatcher.Changed += (s, e) => _cfgChanged = true;
@@ -79,15 +80,15 @@ namespace CloverPitCoop
             if (_cfgChanged)
             {
                 _cfgChanged = false;
-                try { Config.Reload(); } catch (Exception e) { Log.LogWarning("Config reload failed: " + e.Message); }
-                RoomLayout.Reapply();
+                Cfg.ReloadFile(); // raises Changed -> layout re-applied, host sends its settings again
+
             }
 
             if (!_legacyInputOk) return;
             try
             {
-                if (Input.GetKeyDown(Cfg.DumpKey.Value)) RoomDebug.DumpRoom();
-                if (Input.GetKeyDown(Cfg.ReapplyKey.Value)) RoomLayout.Reapply();
+                if (Input.GetKeyDown(CoopConfig.Key(Cfg.debug.dumpKey, KeyCode.F8))) RoomDebug.DumpRoom();
+                if (Input.GetKeyDown(CoopConfig.Key(Cfg.debug.reapplyKey, KeyCode.F7))) RoomLayout.Reapply();
             }
             catch (InvalidOperationException)
             {

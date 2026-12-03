@@ -19,6 +19,8 @@ namespace CloverPitCoop
             public Action Activate;
             public Func<bool> Visible = () => true;
             public bool EditIp, EditPort;
+            public int Page;          // 0 = main, 1 = players
+            public bool Confirm;      // needs a second click within a few seconds
             public TextMeshProUGUI Text;
             public Image Back;
         }
@@ -26,7 +28,12 @@ namespace CloverPitCoop
         private GameObject _canvasGo;
         private GameObject _panel;
         private TextMeshProUGUI _status, _toasts, _hint;
-        private readonly List<Row> _rows = new List<Row>();
+        private readonly List<Row> _rows = new List<Row>();      // rows of the page that's showing
+        private readonly List<Row> _allRows = new List<Row>();
+        private int _page;
+        private TextMeshProUGUI _title;
+        private Row _armed;
+        private float _armedUntil;
         private int _sel;
         private bool _open;
         private string _ip, _port;
@@ -44,8 +51,8 @@ namespace CloverPitCoop
 
         private void Start()
         {
-            _ip = Plugin.Cfg.DirectJoinAddress.Value;
-            _port = Plugin.Cfg.DirectPort.Value.ToString();
+            _ip = Plugin.Cfg.connection.directJoinAddress;
+            _port = Plugin.Cfg.connection.directPort.ToString();
         }
 
         // ------------------------------------------------------------------ building
@@ -86,20 +93,24 @@ namespace CloverPitCoop
             var bg = _panel.AddComponent<Image>();
             bg.color = PanelColor;
             var prt = (RectTransform)_panel.transform;
-            Place(prt, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(760, 560));
+            BuildRows();
+            int maxRows = 0;
+            for (int pg = 0; pg <= 1; pg++) { int n = 0; foreach (var r in _allRows) if (r.Page == pg) n++; maxRows = Mathf.Max(maxRows, n); }
+            Place(prt, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(760, 100 + 56 * maxRows + 80));
             var outline = _panel.AddComponent<UnityEngine.UI.Outline>();
             outline.effectColor = SelColor;
             outline.effectDistance = new Vector2(3, -3);
 
-            var title = MakeText(prt, "Title", 40, TextAlignmentOptions.Top);
+            var title = _title = MakeText(prt, "Title", 40, TextAlignmentOptions.Top);
             title.text = "CO-OP";
             title.color = SelColor;
             Place(title.rectTransform, new Vector2(0.5f, 1), new Vector2(0.5f, 1), new Vector2(0, -20), new Vector2(700, 56));
 
-            BuildRows();
-            float y = -100;
-            foreach (var r in _rows)
+            var pageY = new float[] { -100, -100 };
+            foreach (var r in _allRows)
             {
+                float y = pageY[r.Page];
+                pageY[r.Page] -= 56;
                 var go = new GameObject("Row", typeof(RectTransform));
                 go.transform.SetParent(prt, false);
                 r.Back = go.AddComponent<Image>();
@@ -107,8 +118,8 @@ namespace CloverPitCoop
                 Place((RectTransform)go.transform, new Vector2(0.5f, 1), new Vector2(0.5f, 1), new Vector2(0, y), new Vector2(680, 48));
                 r.Text = MakeText(go.transform, "Label", 28, TextAlignmentOptions.MidlineLeft);
                 Place(r.Text.rectTransform, new Vector2(0, 0.5f), new Vector2(0, 0.5f), new Vector2(18, 0), new Vector2(650, 44), pivot: new Vector2(0, 0.5f));
-                y -= 56;
             }
+            ShowPage(0);
 
             _hint = MakeText(prt, "Hint", 20, TextAlignmentOptions.Bottom);
             _hint.color = new Color(0.7f, 0.7f, 0.65f);
@@ -118,10 +129,89 @@ namespace CloverPitCoop
             return true;
         }
 
+        private void ShowPage(int page)
+        {
+            _page = page;
+            _rows.Clear();
+            foreach (var r in _allRows)
+            {
+                bool on = r.Page == page;
+                if (r.Back != null) r.Back.gameObject.SetActive(on);
+                if (on) _rows.Add(r);
+            }
+            _sel = 0;
+            _armed = null;
+            if (_title != null) _title.text = page == 0 ? "CO-OP" : "CO-OP  /  PLAYERS";
+        }
+
+        /// <summary>Runs a row's action; rows marked Confirm need a second click within 4 seconds.</summary>
+        private void Activate(Row r)
+        {
+            if (r.Confirm && (_armed != r || Time.unscaledTime > _armedUntil))
+            {
+                _armed = r;
+                _armedUntil = Time.unscaledTime + 4f;
+                return;
+            }
+            _armed = null;
+            r.Activate();
+        }
+
+        private bool Armed(Row r) => r != null && _armed == r && Time.unscaledTime <= _armedUntil;
+
+        private Row Add(Row r) { _allRows.Add(r); return r; }
+
+        private string PartnerLine()
+        {
+            if (S.Transport == null) return "Not connected";
+            if (!S.IsLinked) return "No partner yet";
+            string id = S.Transport.PartnerId;
+            return $"{S.Partner.Name}" + (string.IsNullOrEmpty(id) ? "" : $"   <color=#888>{id}</color>");
+        }
+
+        private bool HasPartner => S.Transport != null && S.IsLinked;
+
+        private void BuildPlayerRows()
+        {
+            Row kick = null, banS = null, banP = null, clearS = null, clearP = null;
+            Add(new Row { Page = 1, Label = () => "Partner:  " + PartnerLine(), Activate = () => { } });
+            kick = Add(new Row
+            {
+                Page = 1, Confirm = true,
+                Label = () => !HasPartner ? "Kick  <color=#888>(no partner)</color>" : Armed(kick) ? "Kick: click again to confirm" : (CoopSession.IsHost ? "Kick" : "Leave the game"),
+                Activate = () => { if (HasPartner) S.RemovePartner(CoopSession.RemoveKind.Kick); },
+            });
+            banS = Add(new Row
+            {
+                Page = 1, Confirm = true,
+                Label = () => !HasPartner ? "Ban for this session  <color=#888>(no partner)</color>" : Armed(banS) ? "Ban for this session: click again to confirm" : "Ban for this session",
+                Activate = () => { if (HasPartner) S.RemovePartner(CoopSession.RemoveKind.BanSession); },
+            });
+            banP = Add(new Row
+            {
+                Page = 1, Confirm = true,
+                Label = () => !HasPartner ? "Ban permanently  <color=#888>(no partner)</color>" : Armed(banP) ? "Ban permanently: click again to confirm" : "Ban permanently",
+                Activate = () => { if (HasPartner) S.RemovePartner(CoopSession.RemoveKind.BanPermanent); },
+            });
+            clearS = Add(new Row
+            {
+                Page = 1, Confirm = true,
+                Label = () => Armed(clearS) ? "Clear session bans: click again to confirm" : $"Clear session bans  <color=#888>({BanList.SessionCount})</color>",
+                Activate = () => { BanList.ClearSession(); S.Toast("Session bans cleared."); },
+            });
+            clearP = Add(new Row
+            {
+                Page = 1, Confirm = true,
+                Label = () => Armed(clearP) ? "Clear permanent bans: click again to confirm" : $"Clear permanent bans  <color=#888>({BanList.PermanentCount})</color>",
+                Activate = () => { BanList.ClearPermanent(); S.Toast("Permanent bans cleared."); },
+            });
+            Add(new Row { Page = 1, Label = () => "Back", Activate = () => ShowPage(0) });
+        }
+
         private void BuildRows()
         {
-            _rows.Clear();
-            _rows.Add(new Row
+            _allRows.Clear();
+            Add(new Row
             {
                 Label = () => S.Transport is Net.SteamTransport st && st.IsHost ? "Invite a Steam friend" : "Host with Steam",
                 Activate = () =>
@@ -133,13 +223,15 @@ namespace CloverPitCoop
                     S.Toast("Hosting a Steam lobby. The invite window opens when it's ready.");
                 },
             });
-            _rows.Add(new Row { Label = () => "Join with Steam: accept your friend's invite in Steam", Activate = () => S.Toast("Open Steam (Shift+Tab) and accept your friend's game invite.") });
-            _rows.Add(new Row { Label = () => "Direct IP:   " + _ip + (Blink(0) ? "_" : ""), EditIp = true, Activate = () => { } });
-            _rows.Add(new Row { Label = () => "Port:   " + _port + (Blink(1) ? "_" : ""), EditPort = true, Activate = () => { } });
-            _rows.Add(new Row { Label = () => "Host direct game", Activate = () => { if (TryPort(out int p)) { S.HostDirect(p); S.Toast($"Hosting a direct game on port {p}."); } } });
-            _rows.Add(new Row { Label = () => "Join direct game", Activate = () => { if (TryPort(out int p)) { SaveAddress(); S.JoinDirect(_ip.Trim(), p); S.Toast($"Joining {_ip}:{p}..."); } } });
-            _rows.Add(new Row { Label = () => S.Transport != null ? "Disconnect" : "Disconnect (not connected)", Activate = () => { if (S.Transport != null) { S.Disconnect(); S.Toast("Disconnected."); } } });
-            _rows.Add(new Row { Label = () => "Close", Activate = () => SetOpen(false) });
+            Add(new Row { Label = () => "Join with Steam: accept your friend's invite in Steam", Activate = () => S.Toast("Open Steam (Shift+Tab) and accept your friend's game invite.") });
+            Add(new Row { Label = () => "Direct IP:   " + _ip + (Blink(0) ? "_" : ""), EditIp = true, Activate = () => { } });
+            Add(new Row { Label = () => "Port:   " + _port + (Blink(1) ? "_" : ""), EditPort = true, Activate = () => { } });
+            Add(new Row { Label = () => "Host direct game", Activate = () => { if (TryPort(out int p)) { S.HostDirect(p); S.Toast($"Hosting a direct game on port {p}."); } } });
+            Add(new Row { Label = () => "Join direct game", Activate = () => { if (TryPort(out int p)) { SaveAddress(); S.JoinDirect(_ip.Trim(), p); S.Toast($"Joining {_ip}:{p}..."); } } });
+            Add(new Row { Label = () => S.Transport != null ? "Disconnect" : "Disconnect (not connected)", Activate = () => { if (S.Transport != null) { S.Disconnect(); S.Toast("Disconnected."); } } });
+            Add(new Row { Label = () => "Players" + (HasPartner ? $"  <color=#888>({S.Partner.Name})</color>" : ""), Activate = () => ShowPage(1) });
+            Add(new Row { Label = () => "Close", Activate = () => SetOpen(false) });
+            BuildPlayerRows();
         }
 
         private bool Blink(int which)
@@ -160,8 +252,7 @@ namespace CloverPitCoop
         {
             try
             {
-                Plugin.Cfg.DirectJoinAddress.Value = _ip.Trim();
-                if (int.TryParse(_port, out int p)) Plugin.Cfg.DirectPort.Value = p;
+                Plugin.Cfg.SaveConnection(_ip.Trim(), int.TryParse(_port, out int p) ? p : Plugin.Cfg.connection.directPort);
             }
             catch { }
         }
@@ -247,7 +338,7 @@ namespace CloverPitCoop
                 if (hover >= 0)
                 {
                     _sel = hover;
-                    if (!_rows[hover].EditIp && !_rows[hover].EditPort) _rows[hover].Activate();
+                    if (!_rows[hover].EditIp && !_rows[hover].EditPort) Activate(_rows[hover]);
                 }
                 else if (!RectTransformUtility.RectangleContainsScreenPoint((RectTransform)_panel.transform, m, null)) SetOpen(false);
             }
@@ -271,10 +362,10 @@ namespace CloverPitCoop
 
         private void HandleInput()
         {
-            if (Input.GetKeyDown(Plugin.Cfg.MenuKey.Value)) { SetOpen(!_open); return; }
+            if (Input.GetKeyDown(MenuKey)) { SetOpen(!_open); return; }
             if (!_open) return;
 
-            if (Input.GetKeyDown(KeyCode.Escape)) { SetOpen(false); return; }
+            if (Input.GetKeyDown(KeyCode.Escape)) { if (_page != 0) ShowPage(0); else SetOpen(false); return; }
             HandleMouse();
             if (!_open) return;
             if (Input.GetKeyDown(KeyCode.DownArrow)) _sel = (_sel + 1) % _rows.Count;
@@ -297,18 +388,21 @@ namespace CloverPitCoop
             if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
             {
                 if (r.EditIp || r.EditPort) _sel = (_sel + 1) % _rows.Count;
-                else r.Activate();
+                else Activate(r);
             }
         }
 
+        private static KeyCode MenuKey => CoopConfig.Key(Plugin.Cfg.ui.menuKey, KeyCode.F6);
+
         private void Refresh()
         {
-            var c = Plugin.Cfg;
             string line = S.IsLinked
-                ? $"<color=#7CD957>CO-OP</color>  with {S.Partner.Name}" + (S.Partner.InRun ? $"  |  their rounds left: {S.Partner.RoundsLeft}" + (S.Partner.HasDoorKey ? "  |  has key" : "") : "  |  not in a run")
+                ? $"<color=#7CD957>CO-OP</color>  with {S.Partner.Name}" + (Plugin.Cfg.UsingHostSettings ? "  |  host's rules" : "") + (S.Partner.InRun ? $"  |  their rounds left: {S.Partner.RoundsLeft}" + (S.Partner.HasDoorKey ? "  |  has key" : "") : "  |  not in a run")
                 : S.Transport != null ? "<color=#F08C1A>CO-OP</color>  " + S.Transport.Status
-                : $"<color=#888>CO-OP  not connected ({c.MenuKey.Value})</color>";
+                : $"<color=#888>CO-OP  not connected ({MenuKey})</color>";
+            if (!Plugin.Cfg.ui.showStatus) line = "";
             if (_status.text != line) _status.text = line;
+            if (_toasts.fontSize != Plugin.Cfg.ui.toastFontSize) _toasts.fontSize = Plugin.Cfg.ui.toastFontSize;
 
             var toasts = S.Toasts;
             string t = toasts.Count == 0 ? "" : string.Join("\n", toasts);
@@ -327,7 +421,7 @@ namespace CloverPitCoop
             Row cur = _rows[_sel];
             _hint.text = cur.EditIp || cur.EditPort
                 ? "Type to edit  |  Backspace to delete  |  Enter: next  |  Esc: close"
-                : $"Click or Enter: choose  |  Up/Down: move  |  Esc or {c.MenuKey.Value}: close";
+                : $"Click or Enter: choose  |  Up/Down: move  |  Esc or {MenuKey}: close";
         }
 
         private void OnDestroy()

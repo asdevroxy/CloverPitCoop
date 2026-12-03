@@ -13,7 +13,7 @@ namespace CloverPitCoop
         /// its colliders on Ignore Raycast so the game's click/aim raycasts can never land on it.
         /// Colliders are turned off: players sit at fixed spots and must not be able to click the partner's things.
         /// </summary>
-        public static void MakeInert(GameObject root, bool screens = true)
+        public static void MakeInert(GameObject root, bool screens = true, bool solids = true)
         {
             int removed = 0;
             foreach (var mb in root.GetComponentsInChildren<MonoBehaviour>(true))
@@ -28,9 +28,19 @@ namespace CloverPitCoop
             foreach (var rb in root.GetComponentsInChildren<Rigidbody>(true)) UnityEngine.Object.DestroyImmediate(rb);
             foreach (var a in root.GetComponentsInChildren<AudioSource>(true)) a.enabled = false;
 
-            // Copied particle effects (sparks, alarms, blood...) would play on the partner's side for no reason.
+            // Copied particle effects (sparks, confetti, glow...) must not play on their own. On the partner half they
+            // are stopped and then started/stopped by StationSync when the partner's own effects play; elsewhere
+            // (or with particle sync off) they're switched off for good.
+            bool driven = screens && Plugin.Cfg.sync.syncParticles;
             foreach (var ps in root.GetComponentsInChildren<ParticleSystem>(true))
             {
+                if (driven)
+                {
+                    var main = ps.main;
+                    main.playOnAwake = false;
+                    ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    continue;
+                }
                 var em = ps.emission;
                 em.enabled = false;
                 var psr = ps.GetComponent<ParticleSystemRenderer>();
@@ -111,10 +121,52 @@ namespace CloverPitCoop
                 else if (kept.Count == 0) outlines -= mats.Length;
             }
 
-            // Players sit at fixed spots, so the copy needs no colliders at all. Turning them off (instead of moving
-            // them to another layer) keeps every mesh on its original layer, which the game camera is set to draw.
-            foreach (var c in root.GetComponentsInChildren<Collider>(true)) c.enabled = false;
-            Plugin.Log.LogInfo($"VisualCopy: stripped {removed} game scripts and {outlines} outline materials from {root.name}.");
+            // The partner's half must stay solid (players can walk), but the game's click raycasts must never land on it.
+            // Each solid collider is rebuilt on a child object on the Ignore Raycast layer, so the mesh keeps its own
+            // layer (which the game camera draws). Triggers are simply turned off.
+            int solid = 0;
+            int solidLayer = SolidLayer();
+            foreach (var c in root.GetComponentsInChildren<Collider>(true))
+            {
+                if (c == null) continue;
+                bool wasSolid = c.enabled && !c.isTrigger;
+                c.enabled = false;
+                if (!solids || !wasSolid || !Plugin.Cfg.sync.partnerHalfIsSolid) continue;
+                if (CloneCollider(c, solidLayer)) solid++;
+            }
+            Plugin.Log.LogInfo($"VisualCopy: stripped {removed} game scripts and {outlines} outline materials and kept {solid} solid colliders on {root.name}.");
+        }
+
+        private const int IgnoreRaycastLayer = 2;
+
+        /// <summary>Ignore Raycast, unless the game stopped that layer from hitting the player (then the original layer is kept).</summary>
+        private static int SolidLayer()
+        {
+            int playerLayer = 0;
+            try { var pl = PlayerScript.instanceP1; if (pl != null) playerLayer = pl.gameObject.layer; } catch { }
+            return Physics.GetIgnoreLayerCollision(playerLayer, IgnoreRaycastLayer) ? -1 : IgnoreRaycastLayer;
+        }
+
+        private static bool CloneCollider(Collider c, int layer)
+        {
+            var go = new GameObject("§coopsolid");
+            go.layer = layer >= 0 ? layer : c.gameObject.layer;
+            go.transform.SetParent(c.transform, false);
+            Collider n = null;
+            switch (c)
+            {
+                case BoxCollider b: { var x = go.AddComponent<BoxCollider>(); x.center = b.center; x.size = b.size; n = x; break; }
+                case SphereCollider sp: { var x = go.AddComponent<SphereCollider>(); x.center = sp.center; x.radius = sp.radius; n = x; break; }
+                case CapsuleCollider cp: { var x = go.AddComponent<CapsuleCollider>(); x.center = cp.center; x.radius = cp.radius; x.height = cp.height; x.direction = cp.direction; n = x; break; }
+                case MeshCollider m:
+                    {
+                        if (m.sharedMesh == null) break;
+                        var x = go.AddComponent<MeshCollider>(); x.sharedMesh = m.sharedMesh; x.convex = m.convex; n = x; break;
+                    }
+            }
+            if (n == null) { UnityEngine.Object.DestroyImmediate(go); return false; }
+            n.sharedMaterial = c.sharedMaterial;
+            return true;
         }
 
         /// <summary>Our screen texture -> the partner copy's texture (filled by the partner's streamed frames).</summary>
