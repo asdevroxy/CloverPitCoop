@@ -70,6 +70,9 @@ namespace CloverPitCoop
             go.AddComponent<SharedEconomy>();
             go.AddComponent<PartnerView>();
             go.AddComponent<StationSync>();
+            go.AddComponent<SlotScreenSync>();
+            go.AddComponent<RunSync>();
+            go.AddComponent<PartnerPhone>();
         }
 
         private bool _steamHooked;
@@ -176,7 +179,6 @@ namespace CloverPitCoop
         public void JoinDirect(string ip, int port) { Disconnect(); Transport = TcpTransport.Join(ip, port, Plugin.Cfg.connection.directPassword); }
 
                 private float _lastRelink = -999f;
-        private float _lastStationResend = -999f;
         private bool _versionWarned;
 
         /// <summary>Partner gone but the transport stays open: forget their state and keep saying hello, so they can come back.</summary>
@@ -396,6 +398,7 @@ namespace CloverPitCoop
                         GameRules.OnLinked();
                         PartnerView.Instance?.OnLinked();
                         StationSync.Instance?.OnLinked();
+                        PartnerPhone.Instance?.OnLinked();
                         // Station data rides Steam's unordered bulk channel, so some of it can beat the hello here and is
                         // ignored (nothing counts before the handshake). Ask for a full copy now that we're linked.
                         if (first) Send(Msg.Begin(MsgType.StationRequest).ms);
@@ -425,10 +428,11 @@ namespace CloverPitCoop
                     case MsgType.Card: PartnerView.Instance?.ReceiveCard(r); break;
                     case MsgType.ScreenFrame: PartnerView.Instance?.ReceiveScreen(r); break;
                     case MsgType.StationState: StationSync.Instance?.Receive(r); break;
+                    case MsgType.ScreenSymbols: SlotScreenSync.Instance?.Receive(r); break;
+                    case MsgType.RunState: RunSync.Instance?.Receive(r); break;
+                    case MsgType.ScreenEffect: SlotScreenSync.Instance?.ReceiveEffect(r); break;
+                    case MsgType.PhoneHistory: PartnerPhone.Instance?.Receive(r); break;
                     case MsgType.StationRequest:
-                        // A full resend is big: at most one every 2 seconds, however often the partner asks.
-                        if (Time.unscaledTime - _lastStationResend < 2f) break;
-                        _lastStationResend = Time.unscaledTime;
                         StationSync.Instance?.ResendAll();
                         break;
                     case MsgType.DoorReady: GameRules.ReceiveDoorReady(r); break;

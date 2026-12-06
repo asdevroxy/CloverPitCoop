@@ -18,7 +18,7 @@ namespace CloverPitCoop
             public Func<string> Label;
             public Action Activate;
             public Func<bool> Visible = () => true;
-            public bool EditIp, EditPort;
+            public bool EditIp, EditPort, EditPass;
             public int Page;          // 0 = main, 1 = players
             public bool Confirm;      // needs a second click within a few seconds
             public TextMeshProUGUI Text;
@@ -36,7 +36,7 @@ namespace CloverPitCoop
         private float _armedUntil;
         private int _sel;
         private bool _open;
-        private string _ip, _port;
+        private string _ip, _port, _pass;
         private bool _openInviteWhenReady;
         private TMP_FontAsset _font;
         private Material _textMat;
@@ -53,6 +53,7 @@ namespace CloverPitCoop
         {
             _ip = Plugin.Cfg.connection.directJoinAddress;
             _port = Plugin.Cfg.connection.directPort.ToString();
+            _pass = Plugin.Cfg.connection.directPassword ?? "";
         }
 
         // ------------------------------------------------------------------ building
@@ -231,7 +232,14 @@ namespace CloverPitCoop
             Add(new Row { Label = () => "Join with Steam: accept a friend's invite", Activate = () => S.Toast("Open Steam (Shift+Tab) and accept your friend's game invite.") });
             Add(new Row { Label = () => "Direct IP:   " + _ip + (Blink(0) ? "_" : ""), EditIp = true, Activate = () => { } });
             Add(new Row { Label = () => "Port:   " + _port + (Blink(1) ? "_" : ""), EditPort = true, Activate = () => { } });
-            Add(new Row { Label = () => "Host direct game", Activate = () => { if (TryPort(out int p)) { S.HostDirect(p); S.Toast($"Hosting a direct game on port {p}."); } } });
+            // Direct-game password: each player types their own (it's never synced from the host, and never sent).
+            // Shown masked so it doesn't end up on a stream or screenshot.
+            Add(new Row
+            {
+                Label = () => "Password:   " + (_pass.Length == 0 && !Blink(2) ? "<color=#888>none (anyone can join)</color>" : new string('*', _pass.Length)) + (Blink(2) ? "_" : ""),
+                EditPass = true, Activate = () => { },
+            });
+            Add(new Row { Label = () => "Host direct game", Activate = () => { if (TryPort(out int p)) { SaveAddress(); S.HostDirect(p); S.Toast($"Hosting a direct game on port {p}."); } } });
             Add(new Row { Label = () => "Join direct game", Activate = () => { if (TryPort(out int p)) { SaveAddress(); S.JoinDirect(_ip.Trim(), p); S.Toast($"Joining {_ip}:{p}..."); } } });
             Add(new Row { Label = () => S.Transport != null ? "Disconnect" : "Disconnect (not connected)", Activate = () => { if (S.Transport != null) { S.Disconnect(); S.Toast("Disconnected."); } } });
             Add(new Row { Label = () => "Players" + (HasPartner ? $"  <color=#888>({S.Partner.Name})</color>" : ""), Activate = () => ShowPage(1) });
@@ -255,7 +263,7 @@ namespace CloverPitCoop
         private bool Blink(int which)
         {
             Row r = _rows[_sel];
-            bool editing = which == 0 ? r.EditIp : r.EditPort;
+            bool editing = which == 0 ? r.EditIp : which == 1 ? r.EditPort : r.EditPass;
             return editing && (Time.unscaledTime % 1f) < 0.5f;
         }
 
@@ -270,7 +278,7 @@ namespace CloverPitCoop
         {
             try
             {
-                Plugin.Cfg.SaveConnection(_ip.Trim(), int.TryParse(_port, out int p) ? p : Plugin.Cfg.connection.directPort);
+                Plugin.Cfg.SaveConnection(_ip.Trim(), int.TryParse(_port, out int p) ? p : Plugin.Cfg.connection.directPort, _pass);
             }
             catch { }
         }
@@ -320,6 +328,10 @@ namespace CloverPitCoop
             if (_panel != null) _panel.SetActive(open);
             if (open)
             {
+                // Pick up the file's values in case it was edited (and reloaded) while the menu was closed.
+                _ip = Plugin.Cfg.connection.directJoinAddress;
+                _port = Plugin.Cfg.connection.directPort.ToString();
+                _pass = Plugin.Cfg.connection.directPassword ?? "";
                 _savedVisible = Cursor.visible;
                 _savedLock = Cursor.lockState;
                 _lastMouse = Input.mousePosition;
@@ -356,7 +368,7 @@ namespace CloverPitCoop
                 if (hover >= 0)
                 {
                     _sel = hover;
-                    if (!_rows[hover].EditIp && !_rows[hover].EditPort) Activate(_rows[hover]);
+                    if (!IsEdit(_rows[hover])) Activate(_rows[hover]);
                 }
                 else if (!RectTransformUtility.RectangleContainsScreenPoint((RectTransform)_panel.transform, m, null)) SetOpen(false);
             }
@@ -390,7 +402,7 @@ namespace CloverPitCoop
             if (Input.GetKeyDown(KeyCode.UpArrow)) _sel = (_sel + _rows.Count - 1) % _rows.Count;
 
             Row r = _rows[_sel];
-            if (r.EditIp || r.EditPort)
+            if (IsEdit(r))
             {
                 foreach (char ch in Input.inputString)
                 {
@@ -398,17 +410,21 @@ namespace CloverPitCoop
                     {
                         if (r.EditIp && _ip.Length > 0) _ip = _ip.Substring(0, _ip.Length - 1);
                         if (r.EditPort && _port.Length > 0) _port = _port.Substring(0, _port.Length - 1);
+                        if (r.EditPass && _pass.Length > 0) _pass = _pass.Substring(0, _pass.Length - 1);
                     }
+                    else if (r.EditPass) { if (!char.IsControl(ch) && _pass.Length < CoopConfig.MaxPasswordLength) _pass += ch; }
                     else if (r.EditIp && (char.IsLetterOrDigit(ch) || ch == '.' || ch == '-' || ch == ':') && _ip.Length < 64) _ip += ch;
                     else if (r.EditPort && char.IsDigit(ch) && _port.Length < 5) _port += ch;
                 }
             }
             if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
             {
-                if (r.EditIp || r.EditPort) _sel = (_sel + 1) % _rows.Count;
+                if (IsEdit(r)) _sel = (_sel + 1) % _rows.Count;
                 else Activate(r);
             }
         }
+
+        private static bool IsEdit(Row r) => r.EditIp || r.EditPort || r.EditPass;
 
         private static KeyCode MenuKey => CoopConfig.Key(Plugin.Cfg.ui.menuKey, KeyCode.F6);
 
@@ -437,7 +453,7 @@ namespace CloverPitCoop
                 r.Text.color = sel ? Color.black : TextColor;
             }
             Row cur = _rows[_sel];
-            _hint.text = cur.EditIp || cur.EditPort
+            _hint.text = IsEdit(cur)
                 ? "Type to edit  |  Backspace to delete  |  Enter: next  |  Esc: close"
                 : $"Click or Enter: choose  |  Up/Down: move  |  Esc or {MenuKey}: close";
         }

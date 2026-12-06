@@ -37,6 +37,19 @@ namespace CloverPitCoop
 
         // Groups whose pieces are shifted one by one, so their layout is mirrored (slot machine and shelf swap ends of the desk).
         private static readonly string[] OnSlotMachine = { "Toy Phone", "Deck Box & Altar" };
+        // The desk and everything on or around it (machine, shelf, charm spots, skeleton spots, bin, altar) move as ONE
+        // block by the desk's shift, so the partner's desk is an exact copy of theirs and every charm spot on it
+        // (shelf, desk top, the wall beside the shelf) lands exactly where it is for them.
+        private static readonly string[] RigidDesk = { "SLOT TABLE", "Item Organizer", "TrashBin" };
+        private static float? _deskShift;
+        private static float DeskShift()
+        {
+            if (_deskShift.HasValue) return _deskShift.Value;
+            Transform desk = FindPath("SLOT TABLE/Desk", quiet: true);
+            Vector3 c = desk != null ? VisualCenter(desk) : Vector3.zero;
+            _deskShift = Reflect(c).x - c.x;
+            return _deskShift.Value;
+        }
         private static readonly string[] PerChildProps = { "SLOT TABLE", "Store", "Item Organizer", "Run Modifiers - Cards / Altar / Deck Box" };
         // (The altar/deck box group also holds the crane pack far up near the ceiling, so its pieces must move one by one.)
 
@@ -46,6 +59,25 @@ namespace CloverPitCoop
         // Text/picture pieces inside the shell that must not be mirrored. Side-wall ones are turned, the rest shifted.
         private static readonly string[] ShellFrontBackText = { "Decorazioni Muro/Label Lucky Charms", "Decorazioni Muro/Giant Number", "Decorazioni Varie/Real? Text", "Mesh__RaccoinQuad" };
         private static readonly string[] ShellSideWallText = { "Decorazioni Muro/Thin One Text" };
+
+        // Loose shell decorations that sit on a prop: path in the shell, and which prop's shift they take.
+        private static readonly (string path, string follow)[] ShellLooseDecor =
+        {
+            ("MOVABLE DECORATIONS/Mov Decor Holder 0/Decorazioni", "desk"),
+            ("MOVABLE DECORATIONS/Mov Decor Holder 1/Decorazioni", "desk"),
+            ("MOVABLE DECORATIONS/Mov Decor Holder 0/Charms table", "Store/Store Table Holder"),
+            ("MOVABLE DECORATIONS/Mov Decor Holder 1/Charms table", "Store/Store Table Holder"),
+        };
+        private static readonly Dictionary<Transform, string> _fixedShift = new Dictionary<Transform, string>();
+
+        private static float FollowShift(string follow)
+        {
+            if (follow == "desk") return DeskShift();
+            Transform t = FindPath(follow, quiet: true);
+            if (t == null) return DeskShift();
+            Vector3 c = ChildCenter(t);
+            return Reflect(c).x - c.x;
+        }
 
         // Shell pieces not shown on the partner side at all: the wall-decoration mesh has graffiti baked in that would read
         // backwards, and these two sit on the vanilla right wall, which is now the middle of the room.
@@ -88,7 +120,15 @@ namespace CloverPitCoop
             _vanillaScales.Clear();
             _sideWallsScaler = null;
             PartnerHalf = null;
+            _deskShift = null;
             _props.Clear();
+            _fixedShift.Clear();
+            _mirrored.Clear();
+            _shiftAnchors.Clear();
+            _hiddenOwn.RemoveWhere(r => r == null);
+            _partnerSurgery = null;
+            _partnerSurgeryRenderers.Clear();
+            _partnerSurgeryShown = null;
 
             GameObject roomGo = GameObject.Find("Room");
             if (roomGo == null)
@@ -114,6 +154,7 @@ namespace CloverPitCoop
                 ApplyPerPlayer();
                 // The partner copy is never re-copied (the live room now holds charms and UI the game spawned);
                 // its pieces are just re-placed from the current positions of ours.
+                _shiftAnchors.Clear();
                 foreach (var p in _props) PlaceProp(p.copy, p.src, p.sideWall, p.perChild);
                 ApplyShared();
                 Plugin.Log.LogInfo("RoomLayout: layout re-applied from config.");
@@ -155,6 +196,19 @@ namespace CloverPitCoop
                 foreach (string p in ShellFrontBackText) keepText.Add(CopyAsProp(FindPath(p, shellSrc), props, sideWall: false, perChild: false));
                 foreach (string p in ShellSideWallText) keepText.Add(CopyAsProp(FindPath(p, shellSrc), props, sideWall: true, perChild: false));
                 foreach (string p in ShellFrontBackText) SetActiveIfFound(shell, p, false);
+
+                // Papers and post-its lying on the desk/shelf and on the shop table belong to those pieces, not to the
+                // walls: they move with them (the desk as one block, the shop table by its own shift) instead of
+                // being mirrored with the shell.
+                foreach (var (path, follow) in ShellLooseDecor)
+                {
+                    Transform src = FindPath(path, shellSrc, quiet: true);
+                    if (src == null) continue;
+                    _fixedShift[src] = follow;
+                    Transform c = CopyAsProp(src, props, sideWall: false, perChild: false);
+                    if (c != null) c.gameObject.SetActive(src.gameObject.activeInHierarchy);
+                    SetActiveIfFound(shell, path, false);
+                }
                 foreach (string p in ShellSideWallText) SetActiveIfFound(shell, p, false);
             }
 
@@ -175,6 +229,21 @@ namespace CloverPitCoop
             {
                 foreach (string name in FrontBackProps) CopyAsProp(FindPath(name), props, sideWall: false, perChild: Array.IndexOf(PerChildProps, name) >= 0);
                 foreach (string name in SideWallProps) CopyAsProp(FindPath(name), props, sideWall: true, perChild: false);
+                // The partner's DLC surgery machine sits on the back wall like the terminal. Its renderers start as
+                // the game left them (we may have hidden our own), and UpdatePartnerSurgery decides if it shows.
+                Transform surgerySrc = FindPath("Surgery Machine", quiet: true);
+                if (surgerySrc != null)
+                {
+                    _partnerSurgery = CopyAsProp(surgerySrc, props, sideWall: false, perChild: false);
+                    var srcR = surgerySrc.GetComponentsInChildren<Renderer>(true);
+                    var cpyR = _partnerSurgery.GetComponentsInChildren<Renderer>(true);
+                    for (int i = 0; i < cpyR.Length && i < srcR.Length; i++)
+                        if (srcR[i].enabled || _hiddenOwn.Contains(srcR[i])) _partnerSurgeryRenderers.Add(cpyR[i]);
+                    foreach (var r in cpyR) r.enabled = false;
+                    foreach (var c in _partnerSurgery.GetComponentsInChildren<Canvas>(true)) c.enabled = false;
+                }
+                // The toilet is copied as a true mirror image (no text on it), so the partner's faces ours.
+                CopyMirrored(FindPath("WC"), mirror);
             }
             finally
             {
@@ -405,9 +474,30 @@ namespace CloverPitCoop
             {
                 Transform t = FindPath(path);
                 if (t == null) continue;
-                foreach (var r in t.GetComponentsInChildren<Renderer>(true)) r.enabled = false;
+                foreach (var r in t.GetComponentsInChildren<Renderer>(true)) { if (r.enabled) _hiddenOwn.Add(r); r.enabled = false; }
                 foreach (var c in t.GetComponentsInChildren<Collider>(true)) c.enabled = false;
             }
+        }
+
+        // Renderers of ours we switched off; still counted when working out where a prop's copy goes.
+        private static readonly HashSet<Renderer> _hiddenOwn = new HashSet<Renderer>();
+
+        // The partner's surgery machine: shown only while linked to a partner who has the DLC on.
+        private static Transform _partnerSurgery;
+        private static readonly List<Renderer> _partnerSurgeryRenderers = new List<Renderer>();
+        private static bool? _partnerSurgeryShown;
+
+        /// <summary>Called every frame (cheap): shows or hides the partner's surgery machine.</summary>
+        public static void UpdatePartnerSurgery()
+        {
+            if (_partnerSurgery == null) return;
+            var s = CoopSession.Instance;
+            bool show = s != null && s.IsLinked && s.Partner.HasDlc && !Dlc.ForcedOff;
+            if (_partnerSurgeryShown == show) return;
+            _partnerSurgeryShown = show;
+            foreach (var r in _partnerSurgeryRenderers) if (r != null) r.enabled = show;
+            // Its screen is a world-space canvas (not a Renderer): hide that too, or its text floats on the wall.
+            foreach (var c in _partnerSurgery.GetComponentsInChildren<Canvas>(true)) c.enabled = show;
         }
 
         private static Transform Copy(Transform src, Transform parent)
@@ -433,9 +523,30 @@ namespace CloverPitCoop
             return copy;
         }
 
+        private static readonly HashSet<Transform> _mirrored = new HashSet<Transform>();
+
+        /// <summary>Copies a prop under the mirrored shell: the copy is our prop reflected about the middle of the room.</summary>
+        private static Transform CopyMirrored(Transform src, Transform mirrorRoot)
+        {
+            if (src == null) return null;
+            Transform copy = Copy(src, mirrorRoot);
+            _mirrored.Add(copy);
+            _props.Add((copy, src, false, false));
+            PlaceProp(copy, src, false, false);
+            return copy;
+        }
+
         private static void PlaceProp(Transform copy, Transform src, bool sideWall, bool perChild)
         {
             if (copy == null || src == null) return;
+            if (_mirrored.Contains(copy))
+            {
+                // Same pose as ours in room space; the mirrored parent reflects it onto the partner's half.
+                copy.localPosition = src.position;
+                copy.localRotation = src.rotation;
+                copy.localScale = src.lossyScale;
+                return;
+            }
             copy.SetPositionAndRotation(src.position, src.rotation);
             copy.localScale = src.lossyScale;
 
@@ -445,6 +556,23 @@ namespace CloverPitCoop
                 Vector3 target = Reflect(c);
                 Quaternion turn = Quaternion.Euler(0f, 180f, 0f);
                 copy.SetPositionAndRotation(target + turn * (src.position - c), turn * src.rotation);
+                return;
+            }
+
+            if (_fixedShift.TryGetValue(src, out string follow))
+            {
+                float fs = FollowShift(follow);
+                copy.position = src.position + new Vector3(fs, 0f, 0f);
+                AddAnchor(src, VisualCenter(src), fs, true);
+                return;
+            }
+
+            if (Array.IndexOf(RigidDesk, src.name) >= 0)
+            {
+                float ds = DeskShift();
+                copy.position = src.position + new Vector3(ds, 0f, 0f);
+                if (perChild) for (int i = 0; i < src.childCount; i++) AddAnchor(src.GetChild(i), ChildCenter(src.GetChild(i)), ds, true);
+                else AddAnchor(src, VisualCenter(src), ds, false);
                 return;
             }
 
@@ -459,10 +587,11 @@ namespace CloverPitCoop
                     // so they keep the same spot on it as on the partner's own machine.
                     if (Array.IndexOf(OnSlotMachine, srcChild.name) >= 0)
                     {
-                        Transform slot = FindPath("SLOT TABLE/SlotMachine", quiet: true);
-                        if (slot != null) { Vector3 sc = VisualCenter(slot); child.position = srcChild.position + new Vector3(Reflect(sc).x - sc.x, 0f, 0f); continue; }
+                        float ds = DeskShift();
+                        child.position = srcChild.position + new Vector3(ds, 0f, 0f); AddAnchor(srcChild, c, ds, true); continue;
                     }
                     child.position = srcChild.position + new Vector3(Reflect(c).x - c.x, 0f, 0f);
+                    AddAnchor(srcChild, c, Reflect(c).x - c.x, true);
                 }
             }
             else
@@ -472,6 +601,7 @@ namespace CloverPitCoop
                 Transform anchor = src.name == "TrashBin" ? FindPath("SLOT TABLE/Desk", quiet: true) : null;
                 Vector3 c = VisualCenter(anchor != null ? anchor : src);
                 copy.position = src.position + new Vector3(Reflect(c).x - c.x, 0f, 0f);
+                AddAnchor(src, VisualCenter(src), Reflect(c).x - c.x, false);
             }
         }
 
@@ -493,24 +623,127 @@ namespace CloverPitCoop
 
         public static float PartnerShiftFor(Vector3 p)
         {
-            float best = float.MaxValue, shift = Reflect(p).x - p.x;
-            foreach (var rec in _props)
+            // Uses the centres and shifts recorded when the pieces were placed, so a charm gets exactly the shift its
+            // shop box / shelf / drawer got, whatever has moved or been bought since. The mirrored toilet isn't in
+            // the list: it's reflected, not shifted, and it sits right beside the shop.
+            // 1) The smallest piece whose visible box holds the point: a charm in a shop box, a drawer, on the shelf.
+            //    Split pieces (where charms live) first, whole props only if no piece holds it.
+            float shift = Reflect(p).x - p.x;
+            bool found = false;
+            for (int pass = 0; pass < 2 && !found; pass++)
             {
-                if (rec.src == null || rec.sideWall) continue;
-                if (rec.perChild)
+                float bestVol = float.MaxValue;
+                foreach (var a in _shiftAnchors)
                 {
-                    for (int i = 0; i < rec.src.childCount; i++) Consider(rec.src.GetChild(i), true);
+                    if (!a.hasBox || (pass == 0 && !a.piece)) continue;
+                    Bounds b = a.box;
+                    b.Expand(0.1f);
+                    if (!b.Contains(p)) continue;
+                    float vol = b.size.x * b.size.y * b.size.z;
+                    if (vol < bestVol) { bestVol = vol; shift = a.shift; found = true; }
                 }
-                else Consider(rec.src);
+            }
+            if (found) return shift;
+            // 2) Otherwise the nearest split piece (shop boxes, shelf, desk parts, drawers: where charms live),
+            //    then any piece at all. Whole props like the surgery machine or the fan only count as a last resort.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                float best = float.MaxValue;
+                foreach (var a in _shiftAnchors)
+                {
+                    if (pass == 0 && !a.piece) continue;
+                    float d = (a.center - p).sqrMagnitude;
+                    if (d < best) { best = d; shift = a.shift; found = true; }
+                }
+                if (found) return shift;
             }
             return shift;
+        }
 
-            void Consider(Transform t, bool child = false)
+        // Each shifted front/back piece as it was when placed: its visible box, centre and how far it moved.
+        private static readonly List<(Bounds box, bool hasBox, Vector3 center, float shift, bool piece)> _shiftAnchors
+            = new List<(Bounds, bool, Vector3, float, bool)>();
+
+        private static void AddAnchor(Transform t, Vector3 center, float shift, bool piece)
+        {
+            Bounds? b = VisualBounds(t) ?? VisualBounds(t, 25f);
+            _shiftAnchors.Add((b ?? default, b.HasValue, center, shift, piece));
+        }
+
+        private static readonly HashSet<Transform> _charmModels = new HashSet<Transform>();
+        private static int _charmModelsFrame = -1;
+
+        private static bool IsCharmModel(Transform t)
+        {
+            if (_charmModelsFrame != Time.frameCount)
             {
-                Vector3 c = child ? ChildCenter(t) : VisualCenter(t);
-                float d = (c - p).sqrMagnitude;
-                if (d < best) { best = d; shift = child && Array.IndexOf(OnSlotMachine, t.name) >= 0 ? SlotMachineShift() : Reflect(c).x - c.x; }
+                _charmModelsFrame = Time.frameCount;
+                _charmModels.Clear();
+                foreach (var pw in PowerupScript.all)
+                    if (pw != null && pw.meshHolder != null) _charmModels.Add(pw.meshHolder.transform);
             }
+            for (; t != null; t = t.parent) if (_charmModels.Contains(t)) return true;
+            return false;
+        }
+
+        public const int MaxRoomPathDepth = 32;
+
+        /// <summary>
+        /// Where t sits in our room as (child name, index among same-named siblings) from the room root, or null if
+        /// it isn't in the room (or is inside the partner half). The partner resolves it in their own room.
+        /// </summary>
+        public static List<(string name, int k)> RoomPath(Transform t)
+        {
+            if (t == null || _room == null || !t.IsChildOf(_room) || t == _room) return null;
+            if (PartnerHalf != null && t.IsChildOf(PartnerHalf.transform)) return null;
+            var path = new List<(string, int)>();
+            for (Transform c = t; c != _room; c = c.parent)
+            {
+                int k = 0;
+                for (int j = 0; j < c.parent.childCount; j++) { var sib = c.parent.GetChild(j); if (sib == c) break; if (sib.name == c.name) k++; }
+                path.Add((c.name, k));
+                if (path.Count > MaxRoomPathDepth) return null;
+            }
+            path.Reverse();
+            return path;
+        }
+
+        /// <summary>Our own transform at a path the partner sent (null if our room has nothing there).</summary>
+        public static Transform ResolveRoomPath(List<(string name, int k)> path)
+        {
+            if (path == null || _room == null) return null;
+            Transform cur = _room;
+            foreach (var (name, k) in path)
+            {
+                Transform next = null; int left = k;
+                for (int j = 0; j < cur.childCount; j++) { var c = cur.GetChild(j); if (c.name == name && left-- == 0) { next = c; break; } }
+                if (next == null) return null;
+                cur = next;
+            }
+            if (PartnerHalf != null && cur.IsChildOf(PartnerHalf.transform)) return null;
+            return cur;
+        }
+
+        /// <summary>
+        /// The partner-half spot for a pose the partner gave relative to one of their own room objects: found through
+        /// our same object and its copy (or the nearest copied ancestor). False if nothing on the way is copied.
+        /// </summary>
+        public static bool PartnerPoseAt(List<(string name, int k)> path, Vector3 localPos, Quaternion localRot, out Vector3 pos, out Quaternion rot)
+        {
+            pos = default; rot = Quaternion.identity;
+            Transform ours = ResolveRoomPath(path);
+            if (ours == null) return false;
+            for (Transform a = ours; a != null && a != _room; a = a.parent)
+            {
+                Transform copy = CopyOf(a);
+                if (copy == null) continue;
+                Vector3 lp = a.InverseTransformPoint(ours.TransformPoint(localPos));
+                Quaternion lr = Quaternion.Inverse(a.rotation) * (ours.rotation * localRot);
+                pos = copy.TransformPoint(lp);
+                rot = copy.rotation * lr;
+                return true;
+            }
+            return false;
         }
 
         public static Vector3 Reflect(Vector3 p) => new Vector3(2f * MirrorPlaneX - p.x, p.y, p.z);
@@ -525,17 +758,25 @@ namespace CloverPitCoop
 
         private static Vector3 VisualCenter(Transform t, float maxDistance = 6f)
         {
+            Bounds? b = VisualBounds(t, maxDistance);
+            return b.HasValue ? b.Value.center : t.position;
+        }
+
+        /// <summary>Box around everything visible under t (charm models and far-off helper rigs left out), or null.</summary>
+        private static Bounds? VisualBounds(Transform t, float maxDistance = 6f)
+        {
             bool any = false;
             Bounds b = default;
             foreach (var r in t.GetComponentsInChildren<Renderer>(true))
             {
-                if (r is ParticleSystemRenderer || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                if (r is ParticleSystemRenderer || (!r.enabled && !_hiddenOwn.Contains(r)) || !r.gameObject.activeInHierarchy) continue;
+                if (IsCharmModel(r.transform)) continue; // a charm sitting in a shop box mustn't pull its centre around
                 if (r.bounds.size == Vector3.zero) continue;
                 // Some props keep helper rigs far away (the slot machine's screen camera sits at x = 48); ignore them.
                 if ((r.bounds.center - t.position).sqrMagnitude > maxDistance * maxDistance) continue;
                 if (!any) { b = r.bounds; any = true; } else b.Encapsulate(r.bounds);
             }
-            return any ? b.center : t.position;
+            return any ? b : (Bounds?)null;
         }
 
         private static void SetActiveIfFound(Transform root, string path, bool active)
@@ -575,6 +816,33 @@ namespace CloverPitCoop
             // above the symbols poster); the partner's copy shows their values.
             Place(FindPath("Poster Patterns"), Plugin.Cfg.layout.patternsPoster);
             Place(FindPath("Poster Symbols"), Plugin.Cfg.layout.symbolsPoster);
+            // Our toilet, with the two views the game flies to when you use it (the partner's is its mirror image).
+            // If it's ever turned or moved so it reaches the middle, it slides back so it can't run into the partner's.
+            Transform wc = FindPath("WC");
+            Place(wc, Plugin.Cfg.layout.wc, cam?.wcPiss, cam?.wcPoop);
+            KeepOffSeam(wc, Plugin.Cfg.layout.wcSeamGap, cam?.wcPiss, cam?.wcPoop);
+        }
+
+        /// <summary>
+        /// The partner's copy is our mirror image, so anything of ours that reaches the middle of the room runs into
+        /// its own copy. Slides the object (and its camera views) away from the middle until its nearest point is
+        /// <paramref name="gap"/> short of it. Measured from what actually renders, so it holds for any yaw.
+        /// </summary>
+        private static void KeepOffSeam(Transform obj, float gap, params Transform[] anchors)
+        {
+            if (obj == null) return;
+            bool any = false;
+            Bounds b = default;
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(false))
+            {
+                if (!r.enabled || r is ParticleSystemRenderer || r.name.Contains("ToiletPaper")) continue; // the paper roll hangs on a wall
+                if (!any) { b = r.bounds; any = true; } else b.Encapsulate(r.bounds);
+            }
+            if (!any) return;
+            float dx = (SeamX - gap) - b.max.x;
+            if (dx >= 0f) return; // already clear
+            obj.position += new Vector3(dx, 0f, 0f);
+            foreach (var a in anchors) if (a != null) a.position += new Vector3(dx, 0f, 0f);
         }
 
         /// <summary>Shared things, placed in the middle of the widened room.</summary>

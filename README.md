@@ -41,7 +41,9 @@ of each Fusion charm the partner has.
 
 ## Direct (IP) games
 
-Set the same `connection.directPassword` in both players' config files before hosting or joining a direct game.
+Both players type the same password in the **Password** row of the F6 menu (or set `connection.directPassword` in
+their config file) before hosting or joining a direct game. It's each player's own setting: the host's settings
+never change it, and the menu shows it masked.
 The password is checked with a challenge-response, so it is never sent over the network, but the game traffic
 itself is not encrypted. With no password, anyone who can reach the host's port can join, so only leave it empty on
 a LAN you trust. Steam games don't use it.

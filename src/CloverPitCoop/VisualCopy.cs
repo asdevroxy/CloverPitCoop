@@ -70,15 +70,17 @@ namespace CloverPitCoop
                 RenderTexture.active = fresh;
                 GL.Clear(true, true, Color.black);
                 RenderTexture.active = prev;
+                if (Plugin.Cfg.sync.rebuildPartnerScreen) MakeLiveScreen(cam);
             }
             foreach (var kv in remap) PartnerScreens[kv.Key] = (RenderTexture)kv.Value;
+            if (LiveScreenRigs.Count > 0) HideScreenLayerFromOtherCameras();
             int offStage = 0;
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
-                if (r.bounds.center.magnitude > 25f || r.transform.position.magnitude > 25f) { r.enabled = false; offStage++; }
+                if ((r.bounds.center.magnitude > 25f || r.transform.position.magnitude > 25f) && !InLiveScreen(r.transform)) { r.enabled = false; offStage++; }
             foreach (var g in root.GetComponentsInChildren<UnityEngine.UI.Graphic>(true))
-                if (g.transform.position.magnitude > 25f) { g.enabled = false; offStage++; }
+                if (g.transform.position.magnitude > 25f && !InLiveScreen(g.transform)) { g.enabled = false; offStage++; }
             foreach (var t in root.GetComponentsInChildren<TMPro.TMP_Text>(true))
-                if (t.transform.position.magnitude > 25f) { t.enabled = false; offStage++; }
+                if (t.transform.position.magnitude > 25f && !InLiveScreen(t.transform)) { t.enabled = false; offStage++; }
             Plugin.Log.LogInfo($"VisualCopy: hid {offStage} off-stage pieces (copied screen rigs).");
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
             {
@@ -171,6 +173,62 @@ namespace CloverPitCoop
 
         /// <summary>Our screen texture -> the partner copy's texture (filled by the partner's streamed frames).</summary>
         public static readonly System.Collections.Generic.Dictionary<Texture, RenderTexture> PartnerScreens = new System.Collections.Generic.Dictionary<Texture, RenderTexture>();
+
+        // ------------------------------------------------------------------ partner's screen, drawn here
+
+        // The copied screen rig (camera + symbols + texts) is kept running: StationSync already moves its symbols,
+        // swaps its texts and switches its pieces like the partner's, so its camera draws the partner's screen on
+        // this PC. Nothing but a few changed values crosses the network, instead of a JPEG per frame.
+        // The rig sits on a layer of its own that only its camera sees, and every other camera skips that layer,
+        // so it can't show up on our own slot screen (the two rigs are side by side, off-stage).
+        public static readonly System.Collections.Generic.HashSet<Transform> LiveScreenRigs = new System.Collections.Generic.HashSet<Transform>();
+        private static int _screenLayer = -2;
+
+        public static int ScreenLayer
+        {
+            get
+            {
+                if (_screenLayer != -2) return _screenLayer;
+                _screenLayer = -1;
+                for (int i = 31; i >= 8; i--) if (string.IsNullOrEmpty(LayerMask.LayerToName(i))) { _screenLayer = i; break; }
+                if (_screenLayer < 0) Plugin.Log.LogWarning("VisualCopy: no free layer for the partner's screen; it stays blank.");
+                return _screenLayer;
+            }
+        }
+
+        public static bool InLiveScreen(Transform t)
+        {
+            if (LiveScreenRigs.Count == 0) return false;
+            for (; t != null; t = t.parent) if (LiveScreenRigs.Contains(t)) return true;
+            return false;
+        }
+
+        private static void MakeLiveScreen(Camera cam)
+        {
+            int layer = ScreenLayer;
+            if (layer < 0) return;
+            LiveScreenRigs.RemoveWhere(x => x == null);
+            Transform rig = cam.transform;
+            foreach (var t in rig.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = layer;
+            cam.cullingMask = 1 << layer;
+            foreach (var c in rig.GetComponentsInChildren<Canvas>(true))
+                if (c.renderMode != RenderMode.WorldSpace) { c.renderMode = RenderMode.ScreenSpaceCamera; c.worldCamera = cam; }
+            foreach (var l in rig.GetComponentsInChildren<Light>(true)) l.cullingMask = 1 << layer;
+            cam.enabled = true;
+            LiveScreenRigs.Add(rig);
+            Plugin.Log.LogInfo($"VisualCopy: partner screen '{cam.name}' is drawn here (layer {layer}).");
+        }
+
+        /// <summary>Every camera except the partner's screen rigs leaves the screen layer out.</summary>
+        public static void HideScreenLayerFromOtherCameras()
+        {
+            int layer = ScreenLayer;
+            if (layer < 0) return;
+            foreach (var cam in Resources.FindObjectsOfTypeAll<Camera>())
+                if (cam != null && !InLiveScreen(cam.transform)) cam.cullingMask &= ~(1 << layer);
+            foreach (var l in Resources.FindObjectsOfTypeAll<Light>())
+                if (l != null && !InLiveScreen(l.transform)) l.cullingMask &= ~(1 << layer);
+        }
 
         /// <summary>Deletes charm objects (anything carrying a PowerupScript) from a copy, before its scripts are stripped.</summary>
         public static void RemoveCharms(GameObject root)

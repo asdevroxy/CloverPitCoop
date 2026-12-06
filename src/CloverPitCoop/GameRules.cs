@@ -502,19 +502,18 @@ namespace CloverPitCoop
             }
             _hostCard = id;
             if (GameplayData.Instance == null) return;
-            if (GameplayData.RunModifier_AlreadyPicked() || _cardAppliedRun == GameplayData.Instance)
-            {
-                if (GameplayData.RunModifier_GetCurrent() != id)
-                    S.Toast("The host is playing a different memory card. Start new runs together to share it.");
-                return;
-            }
+            bool picked = GameplayData.RunModifier_AlreadyPicked() || _cardAppliedRun == GameplayData.Instance;
+            if (picked && GameplayData.RunModifier_GetCurrent() == id) return; // already the host's
+            // Not picked yet, or a different card: the client always plays the host's card, so it's switched over.
+            // (A different card's own setup, if it had one, can't be undone; its money grants never counted.)
             _cardAppliedRun = GameplayData.Instance;
             CoopSession.ApplyingRemote = true;
             try
             {
                 GameplayData.RunModifier_SetCurrent(id, false);
                 RunModifierScript.OnRunModifierSet(id);
-                S.Toast("Memory card: " + id + " (from the host).");
+                S.Toast((picked ? "Memory card switched to " : "Memory card: ") + id + " (the host's).");
+                Plugin.Log.LogInfo($"GameRules: memory card set to the host's {id}{(picked ? " (replacing ours)" : "")}.");
             }
             finally { CoopSession.ApplyingRemote = false; }
         }

@@ -36,6 +36,7 @@ namespace CloverPitCoop
             if (_items != null && RoomLayout.PartnerHalf != null && _charmsBuiltFor != RoomLayout.BuildId && Time.unscaledTime - _lastCharmsBuild >= 0.25f)
                 try { _lastCharmsBuild = Time.unscaledTime; BuildCharms(); } catch (Exception e) { LogOnce("charms rebuild", e); }
             try { HideSeamCharms(); } catch (Exception e) { LogOnce("seam charms", e); }
+            try { RoomLayout.UpdatePartnerSurgery(); } catch (Exception e) { LogOnce("partner surgery", e); }
             if (S == null || !S.IsLinked)
             {
                 if (_avatar != null) _avatar.SetActive(false);
@@ -597,6 +598,7 @@ namespace CloverPitCoop
             int len = r.ReadInt32();
             if (len <= 0 || len > MaxFrameBytes) return;
             byte[] jpg = r.ReadBytes(len);
+            if (VisualCopy.LiveScreenRigs.Count > 0) return; // we draw the partner's screen ourselves
             // Only small, real JPEGs: LoadImage also takes PNGs, and either format can claim a huge size and eat all memory.
             if (!JpegSizeOk(jpg, 2048)) return;
             FindImageApi();
@@ -664,7 +666,10 @@ namespace CloverPitCoop
                 hash = hash * 31 + (int)p.identifier;
                 foreach (var t in Visual(p).GetComponentsInChildren<Transform>(true)) hash = hash * 3 + (t.gameObject.activeSelf ? 1 : 0);
                 foreach (var rr in Visual(p).GetComponentsInChildren<Renderer>(true)) { var m = rr.sharedMaterial; hash = hash * 7 + (m != null ? m.name.GetHashCode() : 0); }
-                hash = hash * 31 + Mathf.RoundToInt(pos.x * 4f) * 7 + Mathf.RoundToInt(pos.y * 4f) * 13 + Mathf.RoundToInt(pos.z * 4f); // coarse: shop items bob
+                // Shop items bob up and down all the time: their position alone isn't worth a resend (and a rebuild
+                // of every charm copy on the partner's PC). Anything else about them still is.
+                if (Array.IndexOf(StoreCapsuleScript.storePowerups, p) < 0)
+                    hash = hash * 31 + Mathf.RoundToInt(pos.x * 4f) * 7 + Mathf.RoundToInt(pos.y * 4f) * 13 + Mathf.RoundToInt(pos.z * 4f);
             }
             // Resend now and then even if nothing changed: the partner may have just joined or reloaded the room.
             if (hash == _lastCharmsHash && Time.unscaledTime < _nextCharmResend) return;
@@ -677,13 +682,16 @@ namespace CloverPitCoop
             {
                 Transform v = Visual(p);
                 w.Write(p.identifier.ToString());
+                // Equipped skeleton limbs lie in front of the machine and move with it; a limb in a drawer or the
+                // shop goes with that drawer/shop instead.
+                w.Write(PowerupScript.list_EquippedSkeleton.Contains(p));
                 w.Write(v.position);
                 w.Write(v.rotation);
                 w.Write(v.lossyScale);
                 // Modifier looks (extra effect objects, swapped materials) live inside the model.
                 var ts = v.GetComponentsInChildren<Transform>(true);
                 w.Write(ts.Length);
-                foreach (var t in ts) w.Write(t.gameObject.activeSelf);
+                foreach (var t in ts) { w.Write(t.gameObject.activeSelf); w.Write(NameKey(t.name)); }
                 var rs = v.GetComponentsInChildren<Renderer>(true);
                 w.Write(rs.Length);
                 foreach (var rr in rs)
@@ -691,6 +699,20 @@ namespace CloverPitCoop
                     var mats = rr.sharedMaterials;
                     w.Write(mats.Length);
                     foreach (var m in mats) w.Write(m != null ? m.name : "");
+                }
+                // Where it sits on our side (shelf slot, shop box, drawer...), so the partner puts it at the same spot
+                // on their copy of that object instead of guessing from the world position.
+                // The model hangs under its charm, which the game parents onto an organizer spot: use that spot.
+                Transform spot = v.parent;
+                if (spot != null && spot == p.transform) spot = spot.parent;
+                var path = spot != null ? RoomLayout.RoomPath(spot) : null;
+                w.Write(path != null);
+                if (path != null)
+                {
+                    w.Write((byte)path.Count);
+                    foreach (var (name, k) in path) { w.Write(name); w.Write((ushort)Mathf.Min(k, ushort.MaxValue)); }
+                    w.Write(spot.InverseTransformPoint(v.position));
+                    w.Write(Quaternion.Inverse(spot.rotation) * v.rotation);
                 }
             }
             S.Send(ms);
@@ -700,8 +722,11 @@ namespace CloverPitCoop
         {
             public PowerupScript.Identifier id; public Vector3 pos; public Quaternion rot; public Vector3 scale;
             public bool[] active; public string[][] mats;
-            public static implicit operator CharmItem((PowerupScript.Identifier id, Vector3 pos, Quaternion rot, Vector3 scale, bool[] active, string[][] mats) t)
-                => new CharmItem { id = t.id, pos = t.pos, rot = t.rot, scale = t.scale, active = t.active, mats = t.mats };
+            public bool onMachine; // an equipped skeleton limb, lying in front of the slot machine
+            public List<(string name, int k)> path; public Vector3 localPos; public Quaternion localRot; // its spot on the partner's side
+            public int[] keys; // name of each part of the model, matching active[] (only parts with the same name are switched)
+            public static implicit operator CharmItem((PowerupScript.Identifier id, Vector3 pos, Quaternion rot, Vector3 scale, bool[] active, string[][] mats, bool onMachine) t)
+                => new CharmItem { id = t.id, pos = t.pos, rot = t.rot, scale = t.scale, active = t.active, mats = t.mats, onMachine = t.onMachine };
         }
 
         private static Dictionary<string, Material> _materials;
@@ -723,12 +748,35 @@ namespace CloverPitCoop
         }
 
         /// <summary>Gives our copy of a charm the partner's modifier look (effect objects + materials).</summary>
+        /// <summary>A stable number for a part's name (string.GetHashCode differs between runtimes, this doesn't).</summary>
+        private static int NameKey(string n)
+        {
+            unchecked
+            {
+                int h = (int)2166136261;
+                foreach (char c in n.Replace("(Clone)", "").Trim()) h = (h ^ c) * 16777619;
+                return h;
+            }
+        }
+
+        private static readonly HashSet<string> _lookLogged = new HashSet<string>();
+
         private static void ApplyLook(Transform copy, CharmItem it)
         {
             var ts = copy.GetComponentsInChildren<Transform>(true);
+            int skipped = 0;
             if (ts.Length == it.active.Length)
-                for (int k = 1; k < ts.Length; k++) if (ts[k].gameObject.activeSelf != it.active[k]) ts[k].gameObject.SetActive(it.active[k]);
+                for (int k = 1; k < ts.Length; k++)
+                {
+                    // Only switch a part the partner has under the same name at the same spot: their model can hold
+                    // parts ours doesn't (or in another order), and switching the wrong one breaks the model's look.
+                    if (it.keys != null && it.keys[k] != NameKey(ts[k].name)) { skipped++; continue; }
+                    if (ts[k].gameObject.activeSelf != it.active[k]) ts[k].gameObject.SetActive(it.active[k]);
+                }
+            else skipped = -1;
             var rs = copy.GetComponentsInChildren<Renderer>(true);
+            if ((skipped != 0 || rs.Length != it.mats.Length) && _lookLogged.Add(it.id.ToString()))
+                Plugin.Log.LogInfo($"PartnerView: {it.id} model differs from the partner's ({ts.Length} vs {it.active.Length} parts, {skipped} skipped; {rs.Length} vs {it.mats.Length} renderers).");
             if (rs.Length != it.mats.Length) return;
             for (int k = 0; k < rs.Length; k++)
             {
@@ -741,7 +789,12 @@ namespace CloverPitCoop
                     Material found = FindMaterial(it.mats[k][m]);
                     if (found != null) { cur[m] = found; changed = true; }
                 }
-                if (changed) rs[k].sharedMaterials = cur;
+                if (changed)
+                {
+                    if (_lookLogged.Add(it.id + "/mat" + k))
+                        Plugin.Log.LogInfo($"PartnerView: {it.id} renderer {rs[k].name} takes the partner's materials: {string.Join(", ", it.mats[k])}.");
+                    rs[k].sharedMaterials = cur;
+                }
             }
         }
 
@@ -750,7 +803,7 @@ namespace CloverPitCoop
         private static Transform Visual(PowerupScript p) => p.meshHolder != null ? p.meshHolder.transform : p.transform;
 
         private GameObject _charmsHolder;
-        private bool _loggedShift;
+        private readonly HashSet<string> _placeLog = new HashSet<string>();
         private int _charmsBuiltFor = -1;
         private float _lastCharmsBuild = -10f;
         private bool _loggedCharms;
@@ -763,13 +816,15 @@ namespace CloverPitCoop
             for (int i = 0; i < n; i++)
             {
                 string name = r.ReadString();
+                bool onMachine = r.ReadBoolean();
                 Vector3 pos = r.ReadVector3();
                 Quaternion rot = r.ReadQuaternion();
                 Vector3 scale = r.ReadVector3();
                 int na = r.ReadInt32();
                 if (na < 0 || na > 4096) return;
                 var active = new bool[na];
-                for (int k = 0; k < active.Length; k++) active[k] = r.ReadBoolean();
+                var keys = new int[na];
+                for (int k = 0; k < active.Length; k++) { active[k] = r.ReadBoolean(); keys[k] = r.ReadInt32(); }
                 int nr = r.ReadInt32();
                 if (nr < 0 || nr > 1024) return;
                 var mats = new string[nr][];
@@ -780,23 +835,60 @@ namespace CloverPitCoop
                     mats[k] = new string[nm];
                     for (int m = 0; m < mats[k].Length; m++) mats[k][m] = r.ReadString();
                 }
+                List<(string, int)> path = null; Vector3 lpos = default; Quaternion lrot = Quaternion.identity;
+                if (r.ReadBoolean())
+                {
+                    int np = r.ReadByte();
+                    if (np < 1 || np > RoomLayout.MaxRoomPathDepth) return;
+                    path = new List<(string, int)>(np);
+                    for (int k = 0; k < np; k++)
+                    {
+                        string seg = r.ReadString();
+                        int idx = r.ReadUInt16();
+                        if (seg.Length > 128 || idx > 256) return;
+                        path.Add((seg, idx));
+                    }
+                    lpos = r.ReadVector3();
+                    lrot = r.ReadQuaternion();
+                    if (!Finite(lpos) || float.IsNaN(lrot.w) || float.IsInfinity(lrot.w)) path = null;
+                }
                 if (!Finite(pos) || !Finite(scale) || scale.magnitude > 100f || float.IsNaN(rot.w)) continue;
-                if (GameRules.TryParseId(name, out PowerupScript.Identifier id)) items.Add((id, pos, rot, scale, active, mats));
+                if (GameRules.TryParseId(name, out PowerupScript.Identifier id))
+                {
+                    CharmItem it = (id, pos, rot, scale, active, mats, onMachine && GameRules.IsSkeleton(id));
+                    it.path = path; it.localPos = lpos; it.localRot = lrot; it.keys = keys;
+                    items.Add(it);
+                }
             }
             SetItems(items);
         }
 
         private void SetItems(List<CharmItem> items)
         {
-            int sig = items.Count;
+            // What the charms are (which ones, where they sit, their looks) vs. just where exactly they are: a charm
+            // bobbing in the shop or sliding in a drawer only moves the existing copy instead of rebuilding them all.
+            int sig = items.Count, poseSig = 17;
             foreach (var it in items)
             {
-                sig = sig * 31 + (int)it.id * 7 + Mathf.RoundToInt(it.pos.x * 4f) * 13 + Mathf.RoundToInt(it.pos.y * 4f) * 17 + Mathf.RoundToInt(it.pos.z * 4f);
+                sig = sig * 31 + (int)it.id * 7 + (it.onMachine ? 5 : 0);
+                if (it.path != null) foreach (var (n, k) in it.path) sig = sig * 31 + n.GetHashCode() + k;
+                else sig = sig * 31 + Mathf.RoundToInt(it.pos.x * 4f) * 13 + Mathf.RoundToInt(it.pos.y * 4f) * 17 + Mathf.RoundToInt(it.pos.z * 4f);
                 foreach (bool a in it.active) sig = sig * 3 + (a ? 1 : 0);
                 foreach (var ms in it.mats) foreach (var m in ms) sig = sig * 7 + m.GetHashCode();
+                poseSig = poseSig * 31 + Mathf.RoundToInt(it.pos.x * 200f) * 13 + Mathf.RoundToInt(it.pos.y * 200f) * 17 + Mathf.RoundToInt(it.pos.z * 200f)
+                    + Mathf.RoundToInt(it.localPos.x * 200f) * 7 + Mathf.RoundToInt(it.localPos.y * 200f) * 11 + Mathf.RoundToInt(it.localPos.z * 200f) * 19;
             }
-            if (sig == _itemsSig && _charmsHolder != null && _charmsBuiltFor == RoomLayout.BuildId) return;
+            bool built = _charmsHolder != null && _charmsBuiltFor == RoomLayout.BuildId && _copies.Count == items.Count;
+            if (sig == _itemsSig && built)
+            {
+                if (poseSig == _poseSig) return;
+                _poseSig = poseSig;
+                _items = items;
+                UpdatePoses();
+                return;
+            }
             _itemsSig = sig;
+            _poseSig = poseSig;
             _items = items;
             // Rebuilding copies every charm model: at most 4 times a second, the latest list wins.
             if (Time.unscaledTime - _lastCharmsBuild < 0.25f) { _charmsBuiltFor = -1; return; }
@@ -828,7 +920,7 @@ namespace CloverPitCoop
                     var rs = v.GetComponentsInChildren<Renderer>(true);
                     var mats = new string[rs.Length][];
                     for (int k = 0; k < rs.Length; k++) mats[k] = Array.ConvertAll(rs[k].sharedMaterials, m => m != null ? m.name : "");
-                    items.Add((p.identifier, v.position, v.rotation, v.lossyScale, active, mats));
+                    items.Add((p.identifier, v.position, v.rotation, v.lossyScale, active, mats, true));
                 }
             SetItems(items);
         }
@@ -961,7 +1053,43 @@ namespace CloverPitCoop
         }
 
         private List<CharmItem> _items;
-        private int _itemsSig;
+        private int _itemsSig, _poseSig;
+        private readonly List<GameObject> _copies = new List<GameObject>(); // one per item (null: not shown)
+        private Vector3 _qBase;
+
+        /// <summary>Where item it goes on our side of the room.</summary>
+        private static void Place(CharmItem it, out Vector3 pos, out Quaternion rot)
+        {
+            if (!PartnerPose(it, out pos, out rot))
+            {
+                // Skeleton limbs lie in a row in front of the machine: all move with it.
+                float shift = it.onMachine ? RoomLayout.SlotMachineShift() : RoomLayout.PartnerShiftFor(it.pos);
+                pos = it.pos + new Vector3(shift, 0f, 0f); rot = it.rot;
+            }
+        }
+
+        private void UpdatePoses()
+        {
+            for (int i = 0; i < _items.Count && i < _copies.Count; i++)
+            {
+                GameObject go = _copies[i];
+                if (go == null) continue;
+                var it = _items[i];
+                Place(it, out Vector3 pos, out Quaternion rot);
+                if (PowerupScript.GetPowerup_Quick(it.id) == null) { go.transform.position = pos + _qBase; continue; } // a "?"
+                go.transform.SetPositionAndRotation(pos, rot);
+                go.transform.localScale = it.scale;
+            }
+        }
+
+        /// <summary>The partner's charm at the same spot on our copy of the object it sits on, as they see it.</summary>
+        private static bool PartnerPose(CharmItem it, out Vector3 pos, out Quaternion rot)
+        {
+            pos = default; rot = Quaternion.identity;
+            if (it.path == null) return false;
+            try { return RoomLayout.PartnerPoseAt(it.path, it.localPos, it.localRot, out pos, out rot) && Finite(pos); }
+            catch { return false; }
+        }
 
         private void BuildCharms()
         {
@@ -973,26 +1101,28 @@ namespace CloverPitCoop
             _charmsHolder = new GameObject("Coop Partner Charms");
             _charmsHolder.SetActive(false); // nothing inside runs Awake while we strip it
 
-            var unknown = new List<CharmItem>();
+            var unknown = new List<(CharmItem it, int index)>();
             var built = new List<(GameObject copy, Vector3 pos)>();
-            foreach (var it in items)
+            _copies.Clear();
+            for (int idx = 0; idx < items.Count; idx++)
             {
+                var it = items[idx];
+                _copies.Add(null);
                 PowerupScript src = PowerupScript.GetPowerup_Quick(it.id);
                 // A charm this game never loaded (a DLC charm when we don't have the DLC): a "?" goes there instead.
-                if (src == null) { unknown.Add(it); continue; }
+                if (src == null) { unknown.Add((it, idx)); continue; }
                 // The charm's model lives in its meshHolder, which the game re-parents onto the shelf/shop slot.
                 GameObject copy = Instantiate(Visual(src).gameObject, _charmsHolder.transform, false);
                 copy.name = "Partner " + it.id;
                 copy.SetActive(true);
-                // Skeleton limbs lie in a row in front of the machine: all move with it, or neighbours would pick up
-                // different shifts (from the phone, desk, shelf...) and pile into each other.
-                float shift = GameRules.IsSkeleton(it.id) ? RoomLayout.SlotMachineShift() : RoomLayout.PartnerShiftFor(it.pos);
-                Vector3 pos = it.pos + new Vector3(shift, 0f, 0f);
-                if (!_loggedShift) { _loggedShift = true; Plugin.Log.LogInfo($"PartnerView: partner charm {it.id} at {it.pos} shown at x+{shift:0.00}."); }
-                copy.transform.SetPositionAndRotation(pos, it.rot);
+                _copies[idx] = copy;
+                Place(it, out Vector3 pos, out Quaternion rot);
+                if (_placeLog.Add(it.id + "|" + (it.path != null ? string.Join("/", it.path.ConvertAll(x => x.name)) : "-")))
+                    Plugin.Log.LogInfo($"PartnerView: partner charm {it.id} at {it.pos} shown at {pos} (spot: {(it.path != null ? string.Join("/", it.path.ConvertAll(x => x.name)) : "none")}).");
+                copy.transform.SetPositionAndRotation(pos, rot);
                 copy.transform.localScale = it.scale;
                 ApplyLook(copy.transform, it);
-                if (!GameRules.IsSkeleton(it.id)) built.Add((copy, pos));
+                if (!it.onMachine) built.Add((copy, pos));
             }
             VisualCopy.MakeInert(_charmsHolder, screens: false, solids: false);
             _charmsHolder.SetActive(true);
@@ -1011,14 +1141,17 @@ namespace CloverPitCoop
             float qHeight = sized > 0 ? Mathf.Clamp(sizeSum / sized, 0.15f, 1.5f) : 0.45f;
             Vector3 qBase = sized > 0 ? offsetSum / sized : Vector3.zero;
             qBase.x = 0f; qBase.z = 0f; // only lift it: sideways offsets differ charm to charm
-            foreach (var it in unknown)
+            _qBase = qBase;
+            foreach (var (it, idx) in unknown)
             {
-                if (GameRules.IsSkeleton(it.id)) continue;
-                float shift = RoomLayout.PartnerShiftFor(it.pos);
-                Vector3 pos = it.pos + new Vector3(shift, 0f, 0f) + qBase;
+                if (it.onMachine) continue;
+                Vector3 pos;
+                if (PartnerPose(it, out pos, out _)) pos += qBase;
+                else pos = it.pos + new Vector3(RoomLayout.PartnerShiftFor(it.pos), 0f, 0f) + qBase;
                 GameObject q = QuestionMark.Create(_charmsHolder.transform, qHeight, QuestionMarkMaterialSource());
                 q.name = "Partner " + it.id + " (unknown)";
                 q.transform.position = pos;
+                _copies[idx] = q;
             }
             if (!_loggedCharms) { _loggedCharms = true; Plugin.Log.LogInfo($"PartnerView: showing {_charmsHolder.transform.childCount} of the partner's charms (got {items.Count})."); }
         }

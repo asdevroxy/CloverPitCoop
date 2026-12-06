@@ -25,7 +25,11 @@ namespace CloverPitCoop.Net
         Kick = 16,          // "you've been removed" (kick / ban), with a reason; the receiver disconnects
         Card = 17,          // the memory card on the sender's altar: id + holographic (foil) level
         Settings = 15,      // host -> client: the host's rules and layout (JSON), used for this session only
-        JoinDenied = 18,    // host -> joiner: you can't play in this game (reason code + detail); the host then hangs up
+        JoinDenied = 18,
+        ScreenEffect = 21,  // a win effect (coins, stars) the sender's slot screen just spawned: prefab name + spot
+        PhoneHistory = 22,  // the phone abilities the sender has picked (for their voicemail on the partner's side)
+        RunState = 20,      // host -> joiner on another deadline: the host's deadline and the joiner's remembered rounds
+        ScreenSymbols = 19, // the symbols in view on the sender's slot reels (the partner draws the screen itself)    // host -> joiner: you can't play in this game (reason code + detail); the host then hangs up
     }
 
     internal static class Msg

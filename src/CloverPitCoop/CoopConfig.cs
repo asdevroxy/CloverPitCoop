@@ -64,8 +64,11 @@ namespace CloverPitCoop
     internal class SyncSettings
     {
         public float statusPerSecond = 30f;
-        public float stationPerSecond = 24f;
-        public float screenFramesPerSecond = 16f;
+        public float stationPerSecond = 30f;
+        // The partner's slot screen is redrawn on this PC from the synced symbols (rebuildPartnerScreen). The old
+        // JPEG stream is off by default; set screenFramesPerSecond above 0 to send it as well.
+        public bool rebuildPartnerScreen = true;
+        public float screenFramesPerSecond = 0f;
         public int screenMaxSize = 512;
         public int screenJpegQuality = 70;
         public float charmCheckSeconds = 0.25f;
@@ -143,6 +146,9 @@ namespace CloverPitCoop
         public Placement rewardBox = new Placement(new Vector3(2.6f, 6.6f, -6.95f), 90f);
         public Placement securityCamera = new Placement(new Vector3(4f, 9.4f, -6.95f), 90f); // shared, above the reward boxes
         public Placement goldenToiletSticker = new Placement(new Vector3(3f, 4f, -6.96f), 90f); // completion %, on the front wall above the WC
+        // Each player's toilet, where the game puts it (the partner's is the mirror image, on their side).
+        public Placement wc = new Placement(new Vector3(3f, 0f, -6f), 0f);
+        public float wcSeamGap = 0.3f; // the toilet slides away from the middle until its front is this far short of it (so the two never overlap)
         public bool hideMagazineStand = true;
     }
 
@@ -190,23 +196,27 @@ namespace CloverPitCoop
         public static CoopConfig Load(string path)
         {
             var cfg = new CoopConfig { _path = path };
-            cfg._file = ReadFile(path);
-            cfg.WriteFile();
+            cfg._file = ReadFile(path, out bool ok);
+            if (ok) cfg.WriteFile(); // adds any missing keys with their defaults (a broken file is left alone)
             cfg.Rebuild();
             return cfg;
         }
 
-        private static CoopConfig ReadFile(string path)
+        private static CoopConfig ReadFile(string path, out bool ok)
         {
             var c = new CoopConfig();
-            try { if (File.Exists(path)) JsonUtility.FromJsonOverwrite(File.ReadAllText(path), c); }
-            catch (Exception e) { Plugin.Log.LogError($"Config: could not read {path} ({e.Message}). Using defaults until it's fixed."); }
+            ok = true;
+            try { if (File.Exists(path)) ConfigJson.Overwrite(File.ReadAllText(path), c); }
+            catch (Exception e) { ok = false; c = new CoopConfig(); Plugin.Log.LogError($"Config: could not read {path} ({e.Message}). Using defaults until it's fixed; the file is left as it is."); }
             // Untouched defaults from the remodel attempts go back to the original look; colours someone picked are kept.
             var d = new AvatarSettings();
             bool remodelDefault = Near(c.avatar.color, new Color(0.25f, 0.45f, 0.62f, 1f)) || Near(c.avatar.color, new Color(0.3f, 0.31f, 0.26f, 1f));
             // The old high patterns-poster spot (behind the pipes) moves to the new side-by-side layout.
             if (c.layout.patternsPoster != null && (c.layout.patternsPoster.position - new Vector3(-3.98f, 10.2f, 4.25f)).sqrMagnitude < 0.01f)
             { var l = new LayoutSettings(); c.layout.patternsPoster = l.patternsPoster; c.layout.symbolsPoster = l.symbolsPoster; }
+            // 0.9.7/0.9.8 turned the toilets to face each other by default; that default is gone, so an untouched one goes back.
+            if (c.layout.wc != null && (c.layout.wc.position - new Vector3(3f, 0f, -6f)).sqrMagnitude < 0.01f && Mathf.Abs(c.layout.wc.yaw - 90f) < 0.01f)
+                c.layout.wc.yaw = 0f;
             if (remodelDefault)
             {
                 c.avatar.style = d.style;
@@ -221,7 +231,8 @@ namespace CloverPitCoop
         /// <summary>The file changed on disk.</summary>
         public void ReloadFile()
         {
-            _file = ReadFile(_path);
+            _file = ReadFile(_path, out bool ok);
+            if (ok) WriteFile(); // keys deleted or missing come back with their defaults
             Rebuild();
             Plugin.Log.LogInfo("Config reloaded" + (UsingHostSettings ? " (rules and layout still come from the host)." : "."));
         }
@@ -234,17 +245,17 @@ namespace CloverPitCoop
             Rebuild();
         }
 
-        public string SharedJson() => JsonUtility.ToJson(new SharedSettings { rules = rules, layout = layout });
+        public string SharedJson() => ConfigJson.Write(new SharedSettings { rules = rules, layout = layout }, false);
 
         private void Rebuild()
         {
-            JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(_file), this);
+            ConfigJson.Overwrite(ConfigJson.Write(_file, false), this);
             if (_hostShared != null)
             {
                 try
                 {
                     var shared = new SharedSettings();
-                    JsonUtility.FromJsonOverwrite(_hostShared, shared);
+                    ConfigJson.Overwrite(_hostShared, shared);
                     rules = shared.rules;
                     layout = shared.layout;
                 }
@@ -255,13 +266,16 @@ namespace CloverPitCoop
         }
 
         /// <summary>Changes our own connection settings (menu edits) and saves just those to the file.</summary>
-        public void SaveConnection(string address, int port)
+        /// <summary>Menu edit of the direct-connection settings. Local only: never part of what the host shares.</summary>
+        public void SaveConnection(string address, int port, string password)
         {
             _file.connection.directJoinAddress = address;
             _file.connection.directPort = port;
+            _file.connection.directPassword = password ?? "";
             _file.Sanitize();
             connection.directJoinAddress = _file.connection.directJoinAddress;
             connection.directPort = _file.connection.directPort;
+            connection.directPassword = _file.connection.directPassword;
             WriteFile();
         }
 
@@ -269,6 +283,8 @@ namespace CloverPitCoop
         /// Menu edit of our own rule (host or not linked). Saved to our file; a host's linked partner gets it with
         /// the rest of the rules (in memory only). While we play by a host's rules, theirs stays in effect.
         /// </summary>
+        public const int MaxPasswordLength = 64;
+
         public void SaveForceDisableDlc(bool off)
         {
             _file.rules.forceDisableDlc = off;
@@ -280,7 +296,7 @@ namespace CloverPitCoop
         {
             try
             {
-                string json = JsonUtility.ToJson(_file, true);
+                string json = ConfigJson.Write(_file, true);
                 if (json == _lastWritten) return;
                 if (File.Exists(_path) && File.ReadAllText(_path) == json) { _lastWritten = json; return; }
                 File.WriteAllText(_path, json);
@@ -322,7 +338,8 @@ namespace CloverPitCoop
             connection.directPort = Mathf.Clamp(connection.directPort, 1, 65535);
             if (string.IsNullOrWhiteSpace(connection.directJoinAddress)) connection.directJoinAddress = "127.0.0.1";
             if (connection.directPassword == null) connection.directPassword = "";
-            foreach (var p in new[] { layout.atm, layout.deadlineMonitor, layout.patternsPoster, layout.ticketMachine, layout.deadlineBonusScreen, layout.rewardBox, layout.securityCamera, layout.goldenToiletSticker, layout.symbolsPoster })
+            if (connection.directPassword.Length > MaxPasswordLength) connection.directPassword = connection.directPassword.Substring(0, MaxPasswordLength);
+            foreach (var p in new[] { layout.atm, layout.deadlineMonitor, layout.patternsPoster, layout.ticketMachine, layout.deadlineBonusScreen, layout.rewardBox, layout.securityCamera, layout.goldenToiletSticker, layout.symbolsPoster, layout.wc })
             {
                 if (p == null) continue;
                 if (!IsFinite(p.position) || p.position.magnitude > 100f) p.position = Vector3.zero;
@@ -337,6 +354,9 @@ namespace CloverPitCoop
             if (layout.rewardBox == null) layout.rewardBox = new LayoutSettings().rewardBox;
             if (layout.securityCamera == null) layout.securityCamera = new LayoutSettings().securityCamera;
             if (layout.goldenToiletSticker == null) layout.goldenToiletSticker = new LayoutSettings().goldenToiletSticker;
+            if (layout.wc == null) layout.wc = new LayoutSettings().wc;
+            if (float.IsNaN(layout.wcSeamGap) || float.IsInfinity(layout.wcSeamGap)) layout.wcSeamGap = 0.3f;
+            layout.wcSeamGap = Mathf.Clamp(layout.wcSeamGap, 0f, 3f);
             if (layout.symbolsPoster == null) layout.symbolsPoster = new LayoutSettings().symbolsPoster;
         }
 
